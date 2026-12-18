@@ -414,6 +414,26 @@ TEST(router_scored_topk_names_its_score_function) {
     A d; d.t(lg).t(bias).t(ids).t(w).i("M", 2).i("n_expert", 5).i("top_k", 3).i("norm", 1)
         .d("route_scale", 1.5).s("score", "relu").s("dtype", "f32");
     CHECK_EQ(run("router_scored_topk", d), RAD_E_UNSUPPORTED);
+
+    /* "sigmoid_logit" (Mistral 5 Flash): ranks raw logit + bias in f32 while mixture weights use
+     * unbiased sigmoid(logit). Near-saturated logits (4.0 vs 5.0) differ by < 0.012 in sigmoid
+     * score, so a +1.5 bias flips selection in logit space (4.0 + 1.5 = 5.5 > 5.0) while score
+     * space would also flip differently at negative logits (-4.0 + 1.5 = -2.5 < 0.0, whereas in
+     * score space sigmoid(-4.0) + 1.5 = 1.518 > sigmoid(0.0) = 0.5!). */
+    T flg(RAD_F32, {1, 4}); flg.f({0.0f, -4.0f, -1.0f, -2.0f});
+    T fbias(RAD_F32, {4});  fbias.f({0.0f, 1.5f, 0.0f, 0.0f});
+    T fids(RAD_I32, {1, 2}), fw(RAD_F32, {1, 2});
+    REQUIRE_EQ(run("router_scored_topk",
+                   A().t(flg).t(fbias).t(fids).t(fw).i("M", 1).i("n_expert", 4).i("top_k", 2)
+                       .i("norm", 1).d("route_scale", 3.16).s("score", "sigmoid_logit")
+                       .s("dtype", "f32")),
+               RAD_OK);
+    /* Logit keys: [0.0, -2.5, -1.0, -2.0] -> top-2 are experts 0 and 2 (NOT expert 1!). */
+    CHECK_EQ(fids.iat(0), 0);
+    CHECK_EQ(fids.iat(1), 2);
+    const double p0 = 1.0 / (1.0 + std::exp(0.0)), p2 = 1.0 / (1.0 + std::exp(1.0));
+    CHECK(std::fabs(fw.at(0) - p0 / (p0 + p2) * 3.16) < 1e-5);
+    CHECK(std::fabs(fw.at(1) - p2 / (p0 + p2) * 3.16) < 1e-5);
 }
 
 /* stop_status (Ming-3.0-tts): a lane that stopped at its previous frame ends now; a stop counts
@@ -1692,6 +1712,40 @@ TEST(gdp_update_and_chunk_match_torch_small) {
  * and one whose decay underflows to 0 every token. */
 TEST(gdp_update_and_chunk_match_torch_release_heads) {
     gdp_check_case(kGdpFull, kGdpFullALog, kGdpFullDtBias, kGdpFullO, kGdpFullState, "full");
+}
+
+/* Flash's gdp.decay.lower_bound (-20.0): a head whose raw log-decay -exp(A_log)*softplus(a+dt_bias)
+ * would underflow to ~-1000 clamps to lower_bound on step 0, preserving exp(lower_bound) of the
+ * initial state, and gdp_update agrees with gdp_chunk; positive lower_bound is refused. */
+TEST(gdp_lower_bound_clamps_step0_log_decay) {
+    const GdpCase& c = kGdpFull;
+    GdpIn u(c, kGdpFullALog, kGdpFullDtBias), ch(c, kGdpFullALog, kGdpFullDtBias);
+    const int64_t no = u.tok * c.H * c.Dv, ns = (int64_t)c.S * c.H * c.Dv * c.Dk;
+    for (int s = 0; s < c.S; ++s) {
+        st_int(RAD_I32, u.init.t.data, s, 1);
+        st_int(RAD_I32, ch.init.t.data, s, 1);
+    }
+
+    A au = u.args("gdp_update", u.q, u.k, u.v, u.a, u.b);
+    au.d("lower_bound", -2.0);
+    REQUIRE_EQ(run("gdp_update", au), RAD_OK);
+
+    A ac = ch.args("gdp_chunk", ch.q, ch.k, ch.v, ch.a, ch.b, 7);
+    ac.d("lower_bound", -2.0);
+    REQUIRE_EQ(run("gdp_chunk", ac), RAD_OK);
+
+    CHECK(gdp_err(u.o, (const float*)ch.o.mem.data(), no) < 2e-5);
+    CHECK(gdp_err(u.state, (const float*)ch.state.mem.data(), ns) < 2e-5);
+
+    /* Unbounded vs bounded must differ on the fast-decay head in kGdpFull. */
+    GdpIn unb(c, kGdpFullALog, kGdpFullDtBias);
+    for (int s = 0; s < c.S; ++s) st_int(RAD_I32, unb.init.t.data, s, 1);
+    REQUIRE_EQ(run("gdp_update", unb.args("gdp_update", unb.q, unb.k, unb.v, unb.a, unb.b)), RAD_OK);
+    CHECK(gdp_err(u.state, (const float*)unb.state.mem.data(), ns) > 1e-3);
+
+    A bad = u.args("gdp_update", u.q, u.k, u.v, u.a, u.b);
+    bad.d("lower_bound", 0.5);
+    CHECK_EQ(run("gdp_update", bad), RAD_E_SHAPE);
 }
 
 /* The convolution's output is one row [q | k | v] and the gates one row [a | b]; the ops read

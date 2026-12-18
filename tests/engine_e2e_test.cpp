@@ -26,6 +26,7 @@
 #include "mm/media.h"
 #include "server/oai.h"
 #include "format/radfile.h"
+#include "../arch/common/rad_row_reservoir.h"
 
 #include <sys/stat.h>
 
@@ -1425,6 +1426,8 @@ size_t check_recordings_ignore_the_fill(
         const std::string a = tiny::read_text(ones + "/" + name);
         const GramFile g = read(a);
         ++files;
+        /* RADIANCE_CALIB_ROWS is unset in these recordings: no row sample may appear */
+        CHECK(name.rfind("rows.", 0) != 0);
         if (g.values == 0) {
             ++bad;
             fprintf(stderr, "    %s is not a recording file\n", name.c_str());
@@ -1541,6 +1544,232 @@ TEST(gemma4_calibration_grams_do_not_depend_on_what_the_device_memory_held) {
                              [k](int64_t r) { return (size_t)(r * ((int64_t)k + 1)); });
         });
     CHECK_EQ(files, (size_t)(6 * s.layers));
+}
+
+/* ---- RADIANCE_CALIB_ROWS: the row sample beside the Grams (arch/common/rad_calib_rows.h) ----
+ *
+ * One file, RADROWS1: 64 bytes (k, rank, stored, seen, domain, dtype, seed), then `stored` rows. */
+struct RowsFile {
+    bool ok = false;
+    uint32_t k = 0, rank = 0, domain = 0, dtype = 0;
+    uint64_t stored = 0, seen = 0, seed = 0;
+    std::vector<float> v;     /* stored * k values (bf16 widened) */
+};
+
+RowsFile read_rows_file(const std::string& path) {
+    RowsFile f;
+    const std::string a = tiny::read_text(path);
+    if (a.size() < 64 || a.compare(0, 8, "RADROWS1") != 0) return f;
+    std::memcpy(&f.k, a.data() + 8, 4);
+    std::memcpy(&f.rank, a.data() + 12, 4);
+    std::memcpy(&f.stored, a.data() + 16, 8);
+    std::memcpy(&f.seen, a.data() + 24, 8);
+    std::memcpy(&f.domain, a.data() + 32, 4);
+    std::memcpy(&f.dtype, a.data() + 36, 4);
+    std::memcpy(&f.seed, a.data() + 40, 8);
+    const size_t es = f.dtype == 2 ? 4 : 2;
+    if (f.k == 0 || (f.dtype != 1 && f.dtype != 2) || a.size() != 64 + f.stored * f.k * es) return f;
+    f.v.resize((size_t)(f.stored * f.k));
+    for (size_t i = 0; i < f.v.size(); ++i) {
+        if (es == 4) {
+            std::memcpy(&f.v[i], a.data() + 64 + 4 * i, 4);
+        } else {
+            uint16_t b;
+            std::memcpy(&b, a.data() + 64 + 2 * i, 2);
+            const uint32_t u = (uint32_t)b << 16;
+            std::memcpy(&f.v[i], &u, 4);
+        }
+    }
+    f.ok = true;
+    return f;
+}
+
+/* The upper triangle of sum x x^T over a file's rows, packed row by row, in double. */
+std::vector<double> rows_gram_upper(const RowsFile& f) {
+    const size_t k = f.k;
+    std::vector<double> g(k * (k + 1) / 2, 0.0);
+    for (uint64_t r = 0; r < f.stored; ++r) {
+        const float* x = &f.v[(size_t)(r * k)];
+        size_t o = 0;
+        for (size_t i = 0; i < k; ++i)
+            for (size_t j = i; j < k; ++j) g[o++] += (double)x[i] * (double)x[j];
+    }
+    return g;
+}
+
+/* The sum of squares of the f32 at `at` (n of them) and of their difference from `g`. */
+double rel_frobenius(const std::string& bytes, size_t at, const std::vector<double>& g, double scale) {
+    double num = 0, den = 0;
+    for (size_t i = 0; i < g.size(); ++i) {
+        float h;
+        std::memcpy(&h, bytes.data() + at + 4 * i, 4);
+        const double d = (double)h - g[i] * scale;
+        num += d * d;
+        den += (double)h * (double)h;
+    }
+    return std::sqrt(num / den);
+}
+
+/* Which row of a stream of `seen` rows ends in each of `cap` slots (the reservoir's own rule). */
+std::vector<int64_t> final_owner(int64_t seen, int64_t cap, uint64_t seed) {
+    rad::arch::RowReservoir r;
+    r.init(1, cap, rad::arch::RAD_ROWS_F32, seed);
+    std::vector<int64_t> owner((size_t)std::min(seen, cap), -1);
+    for (int64_t i = 0; i < seen; ++i) {
+        const int64_t s = r.slot_of(i);
+        if (s >= 0) owner[(size_t)s] = i;
+    }
+    return owner;
+}
+
+/* --calib-dir over a bf16 Qwen3.5 at --tp 2 (rad_calib_full.h): with a reservoir larger than the
+ * corpus the rows file holds every row of the input in order, and its Gram is the Hessian file's;
+ * with a smaller one the file holds exactly the rows the reservoir's rule names (checked against
+ * the whole sample, row by row), a seed repeats it and another seed changes it, and its Gram
+ * scaled by seen / stored lands within sampling error of the Hessian. */
+TEST(qwen35_calibration_rows_match_the_hessians_and_the_reservoir_rule) {
+    REQUIRE(world().ok);
+    World& w = world();
+    const tiny::Qwen35 s;
+    tiny::TempDir d("e2e_calibrows");
+    auto record = [&](const std::string& name, const char* cap, const char* seed) -> std::string {
+        const std::string dir = d / name;
+        CHECK_EQ(::mkdir(dir.c_str(), 0755), 0);
+        const Ran r = radiance(w.qwen35, { "--tp", "2", "--calib-corpus", w.corpus_short,
+                                           "--calib-dir", dir, "--max-num-batched-tokens", "512",
+                                           "--max-num-seqs", "1" },
+                               { "RADIANCE_HOST_DEVICES=2", "RADIANCE_TRACE_ALLOC=0",
+                                 std::string("RADIANCE_CALIB_ROWS=") + cap,
+                                 std::string("RADIANCE_CALIB_ROWS_SEED=") + seed });
+        if (r.status != 0) fprintf(stderr, "    child exited %d:\n%s\n", r.status, tail(r.log).c_str());
+        CHECK_EQ(r.status, 0);
+        return dir;
+    };
+    const std::string whole = record("whole", "100000", "5");
+    const std::string part = record("part", "100", "5");
+    const std::string again = record("again", "100", "5");
+    const std::string other = record("other", "100", "6");
+
+    /* the Hessian files name the inputs; each has a rows file of the rank that recorded it */
+    std::vector<std::string> stems;
+    for (const auto& e : std::filesystem::directory_iterator(whole)) {
+        const std::string n = e.path().filename().string();
+        const std::string suffix = ".safetensors";
+        if (n.size() > suffix.size() && n.compare(n.size() - suffix.size(), suffix.size(), suffix) == 0)
+            stems.push_back(n.substr(0, n.size() - suffix.size()));
+    }
+    CHECK_EQ(stems.size(), (size_t)(4 * s.layers + 1));
+    size_t checked = 0;
+    double worst = 0.0;
+    for (const std::string& stem : stems) {
+        std::string rows_name;
+        for (int rank = 0; rank < 2 && rows_name.empty(); ++rank) {
+            const std::string n = "rows.r" + std::to_string(rank) + "." + stem + ".bin";
+            if (std::filesystem::exists(whole + "/" + n)) rows_name = n;
+        }
+        REQUIRE(!rows_name.empty());
+        const std::string hess = tiny::read_text(whole + "/" + stem + ".safetensors");
+        uint64_t hl = 0;
+        std::memcpy(&hl, hess.data(), 8);
+        const size_t hess_at = 8 + hl;
+        const size_t rows_at = hess.find("\"rows\":\"");
+        REQUIRE(rows_at != std::string::npos);
+        const uint64_t hess_rows = std::strtoull(hess.c_str() + rows_at + 8, nullptr, 10);
+
+        const RowsFile all = read_rows_file(whole + "/" + rows_name);
+        REQUIRE(all.ok);
+        CHECK_EQ(all.dtype, 1u);
+        CHECK_EQ(all.stored, hess_rows);
+        CHECK_EQ(all.seen, hess_rows);
+        CHECK_EQ(all.seed, (uint64_t)5);
+        const std::vector<double> g = rows_gram_upper(all);
+        CHECK_EQ(g.size() * 4, hess.size() - hess_at);
+        CHECK(rel_frobenius(hess, hess_at, g, 1.0) < 1e-4);
+
+        const RowsFile sub = read_rows_file(part + "/" + rows_name);
+        REQUIRE(sub.ok);
+        CHECK_EQ(sub.k, all.k);
+        CHECK_EQ(sub.stored, (uint64_t)100);
+        CHECK_EQ(sub.seen, hess_rows);
+        const std::vector<int64_t> owner = final_owner((int64_t)sub.seen, 100, 5);
+        size_t wrong = 0;
+        for (int64_t slot = 0; slot < 100; ++slot)
+            if (std::memcmp(&sub.v[(size_t)(slot * sub.k)], &all.v[(size_t)(owner[(size_t)slot] * all.k)],
+                            sizeof(float) * sub.k) != 0) ++wrong;
+        CHECK_EQ(wrong, (size_t)0);
+        CHECK_EQ(tiny::read_text(again + "/" + rows_name), tiny::read_text(part + "/" + rows_name));
+        CHECK(tiny::read_text(other + "/" + rows_name) != tiny::read_text(part + "/" + rows_name));
+
+        /* 100 of ~760 rows: the scaled Gram's trace is the Hessian's within sampling error */
+        const std::vector<double> gs = rows_gram_upper(sub);
+        double tr_s = 0, tr_h = 0;
+        for (size_t i = 0, o = 0; i < sub.k; o += sub.k - i, ++i) {
+            float h;
+            std::memcpy(&h, hess.data() + hess_at + 4 * o, 4);
+            tr_h += h;
+            tr_s += gs[o] * (double)sub.seen / (double)sub.stored;
+        }
+        worst = std::max(worst, std::abs(tr_s / tr_h - 1.0));
+        CHECK(std::abs(tr_s / tr_h - 1.0) < 0.35);
+        ++checked;
+    }
+    fprintf(stderr, "    %zu inputs; the 100-row samples' scaled traces are within %.3f of the Hessians'\n",
+            checked, worst);
+    CHECK_EQ(checked, (size_t)(4 * s.layers + 1));
+}
+
+/* The same at the plugins that tap through CalibTap (Gemma 4: RADGRAM2 files): the rows of gate|up's
+ * input and of the column-split down input are the Gram's, rank by rank, when nothing is dropped. */
+TEST(gemma4_calibration_rows_match_the_grams) {
+    REQUIRE(world().ok);
+    World& w = world();
+    const tiny::Gemma4 s;
+    tiny::TempDir d("e2e_g4calibrows");
+    const std::string dir = d / "out";
+    REQUIRE_EQ(::mkdir(dir.c_str(), 0755), 0);
+    const Ran r = radiance(w.gemma4, { "--tp", "2", "--kld-record", dir + ".rec", "--kld-corpus",
+                                       w.corpus_short, "--max-num-batched-tokens", "512",
+                                       "--max-num-seqs", "1" },
+                           { "RADIANCE_HOST_DEVICES=2", "RADIANCE_CALIB_DIR=" + dir,
+                             "RADIANCE_CALIB_TOKENS=700", "RADIANCE_TRACE_ALLOC=0",
+                             "RADIANCE_CALIB_ROWS=100000" });
+    REQUIRE_RAN(r);
+    /* Every Gram file has a rows file under the same name (the stem, `.part` of a column-split input
+     * included), holding the rows whose Gram it is; and there is no other rows file. */
+    size_t checked = 0, rows_files = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir))
+        if (e.path().filename().string().rfind("rows.", 0) == 0) ++rows_files;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("gram.", 0) != 0) continue;
+        const RowsFile f = read_rows_file(dir + "/rows." + name.substr(5));
+        REQUIRE(f.ok);
+        const std::string gram = tiny::read_text(e.path().string());
+        REQUIRE(gram.size() > 32);
+        uint32_t k = 0;
+        uint64_t grows = 0;
+        std::memcpy(&k, gram.data() + 8, 4);
+        std::memcpy(&grows, gram.data() + 16, 8);
+        CHECK_EQ(f.k, k);
+        CHECK_EQ(f.seen, grows);
+        CHECK_EQ(f.stored, grows);
+        /* RADGRAM2 holds the full square (upper entries valid); compare the upper triangle */
+        const std::vector<double> g = rows_gram_upper(f);
+        double num = 0, den = 0;
+        size_t o = 0;
+        for (size_t i = 0; i < k; ++i)
+            for (size_t j = i; j < k; ++j, ++o) {
+                float h;
+                std::memcpy(&h, gram.data() + 32 + 4 * (i * k + j), 4);
+                num += ((double)h - g[o]) * ((double)h - g[o]);
+                den += (double)h * (double)h;
+            }
+        CHECK(std::sqrt(num / den) < 1e-4);
+        ++checked;
+    }
+    /* per layer: attn_qkv, ffn_gate_up (rank 0) and attn_o.part, ffn_down.part (each rank) */
+    CHECK_EQ(checked, (size_t)(6 * s.layers));
+    CHECK_EQ(rows_files, checked);
 }
 
 /* A container rad-convert made block fp8 (llama_dense_fp8): the fp8 activation quantisers and
