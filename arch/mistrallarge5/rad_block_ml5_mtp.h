@@ -65,6 +65,8 @@ struct Ml5Mtp {
         ActQ       act{}, route{};
         bool       images = false;   /* the trunk declares the vision tower: image rows merge here too */
         bool       coupled = false;  /* --draft-coupling on: the shortlist and the coupled proposal */
+        bool       shortcut_moe = true; /* Nano true (routed reads x0); Flash false (routed reads ffn_norm(r1)) */
+        bool       calib = false;    /* RAD_DRAFT_HISTORY calibration pass (all T rows, no proposal) */
         /* Coupled only, optional: the draft head over a frequency-ranked share of the vocabulary
          * (the plugin's draft-vocab option). `head_src` is the trunk head's stored name, `vocab`
          * this rank's token ids, ascending. Empty: the draft head is the trunk's whole head. */
@@ -120,8 +122,9 @@ struct Ml5Mtp {
         w = wire;
         layer = l;
         E = g.n_embd;
-        if (!b || !w.final_hidden || !w.logits || !w.branch || !w.token || !w.head || !w.act.x ||
-            !w.route.x || g.max_spec < 1)
+        if (!b || !w.final_hidden || (!w.calib && (!w.logits || !w.head)) || !w.branch || !w.token ||
+            !w.act.x || (w.shortcut_moe && !w.route.x) || (!w.calib && g.max_spec < 1) ||
+            (w.calib && (g.max_spec != 0 || w.coupled)))
             return RAD_E_INVAL;
         const int64_t T = g.max_tok;
         hidden = decl_b(b, nm.f("hidden"), RAD_BF16, { T, E }, RAD_BUF_PERSIST);
@@ -146,12 +149,15 @@ struct Ml5Mtp {
         an = gain(bare, nm.ckpt("%s.attention_norm.weight", kPre));
         std::snprintf(bare, sizeof bare, "blk.%d.ffn_norm.weight", layer);
         fn = gain(bare, nm.ckpt("%s.ffn_norm.weight", kPre));
-        std::snprintf(bare, sizeof bare, "blk.%d.route_norm.weight", layer);
-        sn = gain(bare, nm.ckpt("%s.shortcut_moe_pre_norm.weight", kPre));
+        if (w.shortcut_moe) {
+            std::snprintf(bare, sizeof bare, "blk.%d.route_norm.weight", layer);
+            sn = gain(bare, nm.ckpt("%s.shortcut_moe_pre_norm.weight", kPre));
+            if (!sn) return RAD_E_INVAL;
+        }
         RAD_ARCH_TRY(map_eh(b));
         eh = decl_w(b, nm.f("eh_proj.weight"), RAD_BF16, { E, 2 * E }, RAD_ACCESS_PER_TOKEN,
                     RAD_SHARD_NONE, grp);
-        if (!en || !hn || !norm || !an || !fn || !sn || !eh) return RAD_E_INVAL;
+        if (!en || !hn || !norm || !an || !fn || !eh) return RAD_E_INVAL;
 
         op_prev = rw(b, RAD_OP(b, "gather_rows",
                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
@@ -192,18 +198,32 @@ struct Ml5Mtp {
     int declare_join(RadBuilder* b) {
         const int64_t T = g.max_tok;
         op_resid = add(b, T, x0, w.branch, r1);
-        op_sel_x = select(b, x0);
-        op_back_x = cast_op(b, T, E, "bf16", "bf16", tmp, x0);
-        op_sel_r = select(b, r1);
-        op_back_r = cast_op(b, T, E, "bf16", "bf16", tmp, r1);
-        if (!op_resid || !op_sel_x || !op_back_x || !op_sel_r || !op_back_r) return RAD_E_INVAL;
+        if (!op_resid) return RAD_E_INVAL;
+        if (!w.calib) {
+            op_sel_r = select(b, r1);
+            op_back_r = cast_op(b, T, E, "bf16", "bf16", tmp, r1);
+            if (!op_sel_r || !op_back_r) return RAD_E_INVAL;
+            if (w.shortcut_moe) {
+                op_sel_x = select(b, x0);
+                op_back_x = cast_op(b, T, E, "bf16", "bf16", tmp, x0);
+                if (!op_sel_x || !op_back_x) return RAD_E_INVAL;
+            }
+        }
         RAD_ARCH_TRY(ffn_nq.declare(b, g, fn, r1, w.act, E));
-        return route_nq.declare(b, g, sn, x0, w.route, E);
+        return w.shortcut_moe ? route_nq.declare(b, g, sn, x0, w.route, E) : RAD_OK;
     }
 
     /* After the MoE (which wrote routed + shared into `w.branch`): the final add and norm, the
      * output kept as the next round's hidden, the logits, and the drafter's declaration. */
     int declare_head(RadBuilder* b) {
+        if (w.calib) {
+            RadDrafterDecl dd{};
+            dd.name = "mtp";
+            dd.kind = RAD_DRAFT_HISTORY;
+            dd.depth = 0;
+            dd.mask_token = -1;
+            return rad_declare_drafter(b, &dd);
+        }
         const int64_t T = g.max_tok;
         op_final = add(b, T, w.branch, r1, tmp);
         op_norm = rmsnorm(b, norm, tmp, out);
@@ -320,8 +340,8 @@ struct Ml5Mtp {
 
     /* The rows a pass runs its MoE and head on: the proposal rows of a history pass, every row of
      * a draft round. */
-    static int64_t head_rows(const RadBatch* batch) {
-        return batch->draft_pass < 0 ? batch->n_draft_out : batch->n_tok;
+    static int64_t head_rows(const RadBatch* batch, bool calib = false) {
+        return (!calib && batch->draft_pass < 0) ? batch->n_draft_out : batch->n_tok;
     }
 
     void step_inputs(RadCtx* c, const RadBatch* batch) const {
@@ -339,19 +359,22 @@ struct Ml5Mtp {
         attn_nq.step(c, T, an, x0, w.act);
     }
     void step_join(RadCtx* c, const RadBatch* batch) const {
-        const int64_t T = batch->n_tok, L = head_rows(batch);
+        const int64_t T = batch->n_tok, L = head_rows(batch, w.calib);
         RAD_ISSUE_N(c, op_resid, T, brows(x0, T), brows(w.branch, T), brows(r1, T));
-        if (batch->draft_pass < 0) {
+        if (!w.calib && batch->draft_pass < 0) {
             const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
-            RAD_ISSUE_N(c, op_sel_x, L, RAD_B(x0), ids, brows(tmp, L));
-            RAD_ISSUE_N(c, op_back_x, L, brows(tmp, L), brows(x0, L));
+            if (w.shortcut_moe) {
+                RAD_ISSUE_N(c, op_sel_x, L, RAD_B(x0), ids, brows(tmp, L));
+                RAD_ISSUE_N(c, op_back_x, L, brows(tmp, L), brows(x0, L));
+            }
             RAD_ISSUE_N(c, op_sel_r, L, RAD_B(r1), ids, brows(tmp, L));
             RAD_ISSUE_N(c, op_back_r, L, brows(tmp, L), brows(r1, L));
         }
         ffn_nq.step(c, L, fn, r1, w.act);
-        route_nq.step(c, L, sn, x0, w.route);
+        if (w.shortcut_moe) route_nq.step(c, L, sn, x0, w.route);
     }
     void step_head(RadCtx* c, const RadBatch* batch) const {
+        if (w.calib) return;
         const int64_t L = head_rows(batch);
         RAD_ISSUE_N(c, op_final, L, brows(w.branch, L), brows(r1, L), brows(tmp, L));
         RAD_ISSUE_N(c, op_norm, L, brows(tmp, L), RAD_W(norm), brows(out, L));

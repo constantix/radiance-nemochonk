@@ -61,7 +61,7 @@ struct GdpArgs {
   const int *cu, *acc, *init;
   unsigned short* o;
   int H, V, n, verify;
-  float scale, eps;
+  float scale, eps, lower;
   int N;                             // sequences (gdp_chunk's prep kernel walks cu)
   // `state_form` anchor (abi/rad_gdp_anchor.h): the record layout, in floats of a head's block.
   int anchor, groups, gstr, fstr, tmax;
@@ -265,7 +265,7 @@ __device__ __forceinline__ void r4d_gdp_update_body(GdpArgs g) {
     }
     __syncthreads();
     // ---- decay once, then the steps in order
-    const float alpha = expf(-expf(alog) * softplus20(ax + dtb));
+    const float alpha = expf(fmaxf(-expf(alog) * softplus20(ax + dtb), g.lower));
 #pragma unroll
     for (int d = 0; d < 32; ++d) S[d] *= alpha;
     // ---- anchor verify: the row's record (this group's copy of the keys and scalars, and this
@@ -546,7 +546,7 @@ __global__ __launch_bounds__(256) void r4d_gdp_chunk_kernel(GdpArgs g) {
         const int i = 2 * lane + z;
         const int st = c0 + i;
         gs[z] = (i < Lc && st - divn(st, n) * n == 0)
-                    ? neg_ea * softplus20(bfv((unsigned short)pl[z]) + dtb) : 0.f;
+                    ? fmaxf(neg_ea * softplus20(bfv((unsigned short)pl[z]) + dtb), g.lower) : 0.f;
       }
       const double l0 = (double)gs[0], l1 = l0 + (double)gs[1];
       double inc = l1;
@@ -993,7 +993,8 @@ __global__ __launch_bounds__(256) void r4d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
 #pragma unroll
     for (int z = 0; z < 2; ++z) {
       const int i = 2 * lane + z, st = c0 + i;
-      gs[z] = (i < Lc && st - divn(st, n) * n == 0) ? neg_ea * softplus20(bfv((unsigned short)pl[z]) + dtb) : 0.f;
+      gs[z] = (i < Lc && st - divn(st, n) * n == 0)
+                  ? fmaxf(neg_ea * softplus20(bfv((unsigned short)pl[z]) + dtb), g.lower) : 0.f;
     }
     const double l0 = (double)gs[0], l1 = l0 + (double)gs[1];
     double inc = l1;
@@ -1558,7 +1559,10 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
   }
   g.scale = (float)r4d_getf(a, "scale", 1.0);
   g.eps = (float)r4d_getf(a, "l2_eps", 1e-6);
-  if (!std::isfinite(g.scale) || !std::isfinite(g.eps) || g.eps <= 0) return R4D_NO(RAD_E_SHAPE);
+  g.lower = (float)r4d_getf(a, "lower_bound", -INFINITY);
+  if (!std::isfinite(g.scale) || !std::isfinite(g.eps) || g.eps <= 0 || std::isnan(g.lower) ||
+      g.lower > 0.0f)
+    return R4D_NO(RAD_E_SHAPE);
 
   const RadTensor *q = r4d_opt(a, GP_Q), *k = r4d_opt(a, GP_K), *v = r4d_opt(a, GP_V),
                   *ga = r4d_opt(a, GP_A), *gb = r4d_opt(a, GP_B), *al = r4d_opt(a, GP_ALOG),

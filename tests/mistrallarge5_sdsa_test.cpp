@@ -286,4 +286,49 @@ TEST(sdsa_refuses_uneven_heads) {
              RAD_E_UNSUPPORTED);
 }
 
+/* Flash 422B SDSA geometry at TP4: 5632 hidden, 32 query heads (8 per rank), 8 indexer heads. */
+TEST(sdsa_flash_8_head_indexer_tp4) {
+    for (int rank = 0; rank < 4; ++rank) {
+        Geom g = sdsa_geom(true, 4, rank);
+        g.n_embd = 5632;
+        g.n_head = g.n_head_all = 32;
+        RadBuilder b;
+        sdsa_encs(b, true);
+        Names nm("");
+        Sdsa::Wire w{};
+        w.in.x = decl_b(&b, nm.f("in.x"), RAD_BF16, { g.max_tok, g.n_embd });
+        rad_op op_fill = rw(&b, RAD_OP(&b, "fill",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                  RAD_INT("n", g.n_embd),
+                                                  RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
+                                       RAD_NOWEIGHTS),
+                            {}, { w.in.x });
+        REQUIRE_EQ(w.in.declare_trunk(&b, nm, g, "in", g.n_embd), RAD_OK);
+        rad_op op_q = decl_trunk_quant(&b, g.max_tok, g.n_embd, w.in);
+        w.out = decl_b(&b, "out", RAD_BF16, { g.max_tok, g.n_embd });
+        REQUIRE_EQ(Sdsa::declare_wire(&b, nm, g, &w, 8), RAD_OK);
+        Sdsa::Config cfg{};
+        cfg.fp8_kv = true;
+        cfg.idx_heads = 8;
+        Sdsa blk{};
+        Sdsa::Caches caches{};
+        REQUIRE_EQ(blk.declare(&b, nm, g, 5, w, "layers.5.attention", &caches, cfg), RAD_OK);
+        const RecOp* score = find_op(b, "dsa_token_score");
+        REQUIRE(score);
+        CHECK_EQ(pint(score, "heads"), 8);
+        const RecOp* attn = find_op(b, "mqa_attn_sparse");
+        REQUIRE(attn);
+        CHECK_EQ(pint(attn, "heads"), 8);
+        auto k = kit(b, { 1 }, { 15 });
+        RadCtx c;
+        c.b = &b;
+        c.batch = &k->b;
+        RAD_ISSUE_N(&c, op_fill, 16, brows(w.in.x, 16));
+        RAD_ISSUE_N(&c, op_q, 16, brows(w.in.x, 16), brows(w.in.cq(), 16), brows(w.in.cs(), 16));
+        blk.step(&c, &k->b);
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(b, &c);
+    }
+}
+
 RAD_TEST_MAIN()

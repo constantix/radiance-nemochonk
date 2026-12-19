@@ -19,12 +19,12 @@
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test nemotronh_test qwen25_vit_test zimage_arch_test seedvr2_test flashvsr_arch_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
+set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test nemotronh_test qwen25_vit_test zimage_arch_test seedvr2_test flashvsr_arch_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test moe_calib_rows_test)
 
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
     wan_patch_test wan_unipc_test convert_work_queue_test r4d_bf16_gemm_rows_test
-    expert_restore_test r4d_ar_links_test v20_signed_iqr_test rank_cards_test)
+    expert_restore_test r4d_ar_links_test v20_signed_iqr_test rank_cards_test calib_rows_test)
 
 # Shared core/util/rad_util.cpp object compiled once for all no-core tests and standalone GPU helpers.
 add_library(rad_test_util OBJECT ${CMAKE_SOURCE_DIR}/core/util/rad_util.cpp)
@@ -40,7 +40,8 @@ set(RAD_SUITE_CORE_TESTS
     engine_memory_guard_test engine_quiet_test fleet_config_test fleet_guard_test gguf_pair_test gpu_family_test hostbench_test
     hostmem_test issue_div_test kernel_contract_test kld_test kv_i4r_test kv_prefix_state_test
     kv_window_test mtp_block_test mtp_rrs_test p4b_kv_ring_test place_test plugin_options_test
-    plugin_test shard_auto_test share_test spechub_wiring_test systemone_test xstats_test yarn_test)
+    plugin_test shard_auto_test share_test spechub_wiring_test systemone_test xstats_test yarn_test
+    calib_rows_device_test)
 set(RAD_SUITE_TEXT_TESTS
     adversarial_input_test chat_test chatparse_harmony_test ernie55_chat_test json_test
     mistrallarge5_chat_test

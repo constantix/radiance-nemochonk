@@ -49,7 +49,7 @@ static const RadConstraint cDs41EntryStore[] = {
 /* top_k <= 32: round j parks its pick on lane j of the row's wave. */
 static const RadConstraint cDs41RouterScored[] = {
     C_GE("M", 1),     C_GE("n_expert", 1), C_LE("n_expert", 512),
-    C_GE("top_k", 1), C_LE("top_k", 32),   C_IN("score", "sigmoid sqrtsoftplus softmax"),
+    C_GE("top_k", 1), C_LE("top_k", 32),   C_IN("score", "sigmoid sigmoid_logit sqrtsoftplus softmax"),
     C_IN("dtype", "f32"),
 };
 
@@ -57,7 +57,7 @@ static const RadConstraint cDs41RouterScored[] = {
  * `mask`). Same limits; selection moves, weights don't. */
 static const RadConstraint cDs41RouterScoredVL[] = {
     C_GE("M", 1),     C_GE("n_expert", 1), C_LE("n_expert", 512),
-    C_GE("top_k", 1), C_LE("top_k", 32),   C_IN("score", "sigmoid sqrtsoftplus softmax"),
+    C_GE("top_k", 1), C_LE("top_k", 32),   C_IN("score", "sigmoid sigmoid_logit sqrtsoftplus softmax"),
     C_IN("dtype", "f32"),
 };
 

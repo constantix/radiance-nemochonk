@@ -107,7 +107,7 @@ struct Gdp {
     bool anchor = false;
     /* The anchor form's record layout (abi/rad_gdp_anchor.h). */
     int64_t groups = 0, gstr = 0, fstr = 0, tmax = 0;
-    float scale = 1, eps = 1e-6f;
+    float scale = 1, eps = 1e-6f, lower = -INFINITY;
     Rows q, k, v, a, b, o;
     const RadTensor *alog = nullptr, *dtb = nullptr, *state = nullptr, *idx = nullptr,
                     *cu = nullptr, *accepted = nullptr, *init = nullptr;
@@ -130,7 +130,7 @@ struct Gdp {
     /* The token's log decay (fp32, as ML5/gdp.py:672-681 computes it) and its betas. */
     float decay(int64_t t, int64_t h) const {
         const float x = ldt(a.t, a.at(t, h)) + ldt(dtb, h * laststride(dtb));
-        return -ref_exp(ldt(alog, h * laststride(alog))) * act_softplus(x, 20.0f);
+        return std::max(-ref_exp(ldt(alog, h * laststride(alog))) * act_softplus(x, 20.0f), lower);
     }
     float beta(int64_t t, int64_t h, int64_t j) const {
         return act_sigmoid(ldt(b.t, b.at(t, h * n + j)));
@@ -177,9 +177,10 @@ int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
     g->n = p_int(a, "householder", 0);
     g->scale = p_f32(a, "scale", 1.0f);
     g->eps = p_f32(a, "l2_eps", 1e-6f);
+    g->lower = p_f32(a, "lower_bound", -INFINITY);
     if (g->H < 1 || g->K < 1 || g->K > GDP_MAX_DIM || g->V < 1 || g->V > GDP_MAX_DIM ||
         g->n < 1 || g->n > GDP_MAX_N || !std::isfinite(g->scale) || !std::isfinite(g->eps) ||
-        g->eps <= 0)
+        g->eps <= 0 || std::isnan(g->lower) || g->lower > 0.0f)
         return RAD_E_SHAPE;
     const RadTensor& cu = a->t[9];
     if (cu.rank != 1 || cu.dtype != RAD_I32 || cu.shape[0] < 2) return RAD_E_SHAPE;

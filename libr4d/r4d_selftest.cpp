@@ -37622,6 +37622,158 @@ static void dsa_token_select_case(const Plugin& pl) {
     }
 }
 
+static void dsa_token_select_nemo_case(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "dsa_token_select_nemo_i32");
+    const RadKernelInfo* oracle = find_libref_row("dsa_token_select");
+    if (!r || !oracle) { ok("dsa_token_select_nemo_i32", false, "kernel or oracle missing"); return; }
+    struct Case {
+        const char* tag;
+        int64_t M, topk, bs, seqs, cols;
+        bool use_scratch, dense_ties;
+        std::vector<int32_t> cu, pos;
+    };
+    const std::vector<Case> cases = {
+        { "batched_8k",     3, 2048, 16, 1, 8192,  false, false, { 0, 3 },    { 8000, 2047, 5000 }   },
+        { "split_24k",      4, 2048, 16, 2, 24576, true,  false, { 0, 2, 4 }, { 24000, 1200, 19500, 24500 } },
+        { "split_24k_ties", 3, 2048, 16, 1, 24576, true,  true,  { 0, 3 },    { 24100, 16384, 2049 } },
+    };
+    for (const auto& c : cases) {
+        const int64_t blocks = (c.cols + c.bs - 1) / c.bs;
+        const int64_t sc_rs = c.cols + 7, bt_rs = blocks + 2, sl_rs = c.topk + 9;
+        std::vector<uint8_t> hsc((size_t)(c.M * sc_rs * 4) + 256, 0xa5);
+        std::vector<uint8_t> hbt((size_t)(c.seqs * bt_rs) * 4 + 256, 0xa5);
+        std::vector<uint8_t> hp((size_t)(c.M * 2) * 4 + 256, 0xa5);
+        std::vector<uint8_t> hcu((size_t)((c.seqs + 1) * 2) * 4 + 256, 0xa5);
+        std::vector<uint8_t> hsl((size_t)(c.M * sl_rs) * 4 + 256, 0xa5);
+        std::vector<uint8_t> hl((size_t)(c.M * 2) * 4 + 256, 0xa5);
+
+        RadTensor tsc = T(hsc.data() + 128, RAD_F32, { c.M, c.cols }); tsc.stride[0] = sc_rs;
+        RadTensor tbt = T(hbt.data() + 128, RAD_I32, { c.seqs, blocks }); tbt.stride[0] = bt_rs;
+        RadTensor tp  = T(hp.data() + 128, RAD_I32, { c.M }); tp.stride[0] = 2;
+        RadTensor tcu = T(hcu.data() + 128, RAD_I32, { c.seqs + 1 }); tcu.stride[0] = 2;
+        RadTensor tsl = T(hsl.data() + 128, RAD_I32, { c.M, c.topk }); tsl.stride[0] = sl_rs;
+        RadTensor tl  = T(hl.data() + 128, RAD_I32, { c.M }); tl.stride[0] = 2;
+
+        for (int64_t m = 0; m < c.M; ++m)
+            for (int64_t t = 0; t < c.cols; ++t) {
+                float v = (float)((int)(st_mix32((uint32_t)(m * 4099 + t * 17)) % 97) - 30) * 0.25f;
+                if (c.dense_ties && (t % 3) == 0) v = 0.5f;
+                else if ((t % 11) == 0) v = 0.5f;
+                if ((t % 29) == 0) v = -0.0f;
+                if ((t % 47) == 0) v = -INFINITY;
+                ((float*)tsc.data)[m * sc_rs + t] = v;
+            }
+        for (int64_t s = 0; s < c.seqs; ++s)
+            for (int64_t b = 0; b < blocks; ++b)
+                ((int32_t*)tbt.data)[s * bt_rs + b] = (s == 0 && b == 3)
+                    ? -1 : (int32_t)((s * blocks + b) ^ 1);
+        for (int64_t s = 0; s <= c.seqs; ++s) ((int32_t*)tcu.data)[s * 2] = c.cu[(size_t)s];
+        for (int64_t m = 0; m < c.M; ++m) ((int32_t*)tp.data)[m * 2] = c.pos[(size_t)m];
+
+        std::vector<RadParam> ps = { PI("M", c.M), PI("topk", c.topk), PI("window", 0),
+            PI("block_size", c.bs), PI("seqs", c.seqs) };
+        std::vector<RadTensor> ha = { tsc, tbt, tp, tcu, tsl, tl }, da = ha;
+        RadArgs sa{ nullptr, 0, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+        const int64_t sb = (c.use_scratch && r->scratch) ? r->scratch(&sa) : 0;
+
+        void* dsc = dput(hsc); void* dbt = dput(hbt); void* dp = dput(hp);
+        void* dcu = dput(hcu); void* dsl = dput(hsl); void* dl = dput(hl);
+        void* dws = sb > 0 ? dalloc((size_t)sb) : nullptr;
+        if (!dsc || !dbt || !dp || !dcu || !dsl || !dl || (sb > 0 && !dws)) {
+            ok("dsa_token_select_nemo_i32 alloc", false, "hipMalloc failed");
+            dfree_all(); return;
+        }
+        if (dws) (void)hipMemset(dws, 0xa5, (size_t)sb);
+        da[0].data = (char*)dsc + 128; da[1].data = (char*)dbt + 128; da[2].data = (char*)dp + 128;
+        da[3].data = (char*)dcu + 128; da[4].data = (char*)dsl + 128; da[5].data = (char*)dl + 128;
+
+        RadArgs oa{ ha.data(), 6, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+        RadArgs ga{ da.data(), 6, ps.data(), (int)ps.size(), dws, sb, nullptr };
+        const int orc = oracle->launch(&oa, nullptr);
+        const int drc = r->launch(&ga, nullptr);
+        const int sy  = st_stream_sync(nullptr);
+
+        std::vector<uint8_t> gsl(hsl.size()), gl(hl.size());
+        dget_into(dsl, gsl); dget_into(dl, gl);
+        std::vector<bool> w_sl(gsl.size(), false), w_l(gl.size(), false);
+        int64_t diffs = 0;
+        for (int64_t m = 0; m < c.M; ++m) {
+            for (int b = 0; b < 4; ++b) w_l[128 + m * 8 + b] = true;
+            if (((const int32_t*)(gl.data() + 128))[m * 2] != ((const int32_t*)tl.data)[m * 2])
+                ++diffs;
+            for (int64_t k = 0; k < c.topk; ++k) {
+                const int64_t off = m * sl_rs + k;
+                for (int b = 0; b < 4; ++b) w_sl[128 + off * 4 + b] = true;
+                if (((const int32_t*)(gsl.data() + 128))[off] != ((const int32_t*)tsl.data)[off])
+                    ++diffs;
+            }
+        }
+        bool guards = true;
+        for (size_t j = 0; j < gsl.size(); ++j) if (!w_sl[j]) guards = guards && gsl[j] == 0xa5;
+        for (size_t j = 0; j < gl.size(); ++j)  if (!w_l[j])  guards = guards && gl[j] == 0xa5;
+        ok(fmt("dsa_token_select_nemo_i32 %s", c.tag).c_str(),
+           orc == RAD_OK && drc == RAD_OK && sy == 0 && diffs == 0 && guards,
+           fmt("orc=%d drc=%d sy=%d sb=%lld diffs=%lld guards=%d",
+               orc, drc, sy, (long long)sb, (long long)diffs, (int)guards));
+        dfree_all();
+    }
+}
+
+static void router_scored_topk_case(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "router_scored_topk_f32");
+    const RadKernelInfo* oracle = find_libref_row("router_scored_topk");
+    if (!r || !oracle) { ok("router_scored_topk_f32", false, "kernel or oracle missing"); return; }
+    for (const char* score : { "sigmoid", "sigmoid_logit", "sqrtsoftplus" }) {
+        for (int norm : { 0, 1 }) {
+            for (int64_t ne : { (int64_t)128, (int64_t)256 }) {
+                const int64_t M = 7, topk = ne == 128 ? 6 : 8;
+                std::vector<float> hlg((size_t)(M * ne)), hbi((size_t)ne);
+                for (size_t i = 0; i < hlg.size(); ++i)
+                    hlg[i] = ((float)((int)(st_mix32((uint32_t)(i * 37 + 11)) % 401) - 200)) * 0.025f;
+                for (size_t i = 0; i < hbi.size(); ++i)
+                    hbi[i] = ((float)((int)(st_mix32((uint32_t)(i * 97 + 3)) % 201) - 100)) * 0.02f;
+                std::vector<int32_t> hids((size_t)(M * topk), -7), gids((size_t)(M * topk), -9);
+                std::vector<float> hw((size_t)(M * topk), -1.0f), gw((size_t)(M * topk), -2.0f);
+                void* dlg = dput(hlg); void* dbi = dput(hbi);
+                void* dids = dput(gids); void* dw = dput(gw);
+                if (!dlg || !dbi || !dids || !dw) {
+                    ok("router_scored_topk_f32 alloc", false, "hipMalloc failed");
+                    dfree_all(); return;
+                }
+                std::vector<RadTensor> ha = {
+                    T(hlg.data(), RAD_F32, { M, ne }), T(hbi.data(), RAD_F32, { ne }),
+                    T(hids.data(), RAD_I32, { M, topk }), T(hw.data(), RAD_F32, { M, topk }),
+                };
+                std::vector<RadTensor> da = {
+                    T(dlg, RAD_F32, { M, ne }), T(dbi, RAD_F32, { ne }),
+                    T(dids, RAD_I32, { M, topk }), T(dw, RAD_F32, { M, topk }),
+                };
+                std::vector<RadParam> ps = { PI("M", M), PI("n_expert", ne), PI("top_k", topk),
+                    PI("norm", norm), PF("route_scale", 1.25), PS("score", score),
+                    PS("dtype", "f32") };
+                RadArgs oa{ ha.data(), 4, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+                RadArgs ga{ da.data(), 4, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+                const int orc = oracle->launch(&oa, nullptr);
+                const int drc = r->launch(&ga, nullptr);
+                const int sy  = st_stream_sync(nullptr);
+                dget_into(dids, gids); dget_into(dw, gw);
+                int64_t id_diffs = 0;
+                double max_w = 0.0;
+                for (size_t i = 0; i < hids.size(); ++i) {
+                    if (gids[i] != hids[i]) ++id_diffs;
+                    max_w = std::max(max_w, std::fabs((double)gw[i] - (double)hw[i]));
+                }
+                ok(fmt("router_scored_topk_f32 %s ne=%lld topk=%lld norm=%d",
+                       score, (long long)ne, (long long)topk, norm).c_str(),
+                   orc == RAD_OK && drc == RAD_OK && sy == 0 && id_diffs == 0 && max_w < 1e-6,
+                   fmt("orc=%d drc=%d sy=%d id_diffs=%lld max_w=%.2e",
+                       orc, drc, sy, (long long)id_diffs, max_w));
+                dfree_all();
+            }
+        }
+    }
+}
+
 /* NemoChonk's sparse attention rows against libref at small shapes: dsa_quant and kv_store_fp8ds
  * byte-identical, mqa_attn_sparse within the attention tolerance. The full set, at the model's
  * shapes and with timings, is tests/sdsa_device_test.cpp. */
@@ -39966,7 +40118,7 @@ static void device_phase(const Plugin& pl) {
             smoke_row(pl, "gdp_chunk_k128_c64_bf16", gdp_opds(true), {
                         PI("M", T_), PI("heads", Hp), PI("head_k", K), PI("head_v", Vp),
                         PI("householder", np), PI("chunk", 64), PF("scale", 0.088388),
-                        PF("l2_eps", 1e-6), PS("dtype", "bf16"), });
+                        PF("l2_eps", 1e-6), PF("lower_bound", -20.0), PS("dtype", "bf16"), });
         }
         if (sel("gdn_conv_prep_w4_h128_bf16")) {
             if (const RadKernelInfo* r = require_row(pl, "gdn_conv_prep_w4_h128_bf16")) {
@@ -41378,6 +41530,8 @@ static void device_phase(const Plugin& pl) {
             { "hca_attn_bf16", hca_attn_case }, { "dsa_index_store_fp8", dsa_index_store_case },
             { "dsa_token_score_fp8", dsa_token_score_case },
             { "dsa_token_select_i32", dsa_token_select_case },
+            { "dsa_token_select_nemo_i32", dsa_token_select_nemo_case },
+            { "router_scored_topk_f32", router_scored_topk_case },
             { "dsa_quant_pow2_e4m3", dsa_quant_pow2_case },
             { "kv_store_fp8ds", kv_store_fp8ds_case },
         });

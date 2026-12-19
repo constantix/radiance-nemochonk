@@ -87,6 +87,7 @@ struct GdpQ {
         int64_t chunk       = 64;   /* gdp_chunk's block, in steps (FLA's BT, §7) */
         double  norm_eps    = 1e-5; /* o_norm's eps (norm_eps, §1) */
         double  l2_eps      = 1e-6; /* q/k L2 eps, inside the root (§4) */
+        double  lower_bound = -INFINITY; /* gdp.decay.lower_bound (null: -inf; Flash: -20.0) */
 
         int64_t q_dim()    const { return n_head * head_k; }
         int64_t k_dim()    const { return n_head * householder * head_k; }
@@ -177,7 +178,8 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     kv_conv = conv;
     if (cfg.n_head < 1 || cfg.n_head_all != cfg.n_head * g.world || cfg.head_k < 1 ||
         cfg.head_k > 128 || cfg.head_v < 1 || cfg.head_v > 128 || cfg.householder < 1 ||
-        cfg.householder > 4 || cfg.conv_width < 2 || cfg.chunk < 1) {
+        cfg.householder > 4 || cfg.conv_width < 2 || cfg.chunk < 1 ||
+        std::isnan(cfg.lower_bound) || cfg.lower_bound > 0.0) {
         fprintf(stderr, "radiance: gdp: %lld heads a rank of %lld at world %d, head_k %lld, "
                         "head_v %lld, %lld Householder steps is not a geometry this block serves "
                         "(whole heads a rank, dims <= 128, 1..4 steps)\n",
@@ -249,23 +251,25 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         return RAD_E_UNSUPPORTED;
     }
     const double scale = 1.0 / std::sqrt((double)cfg.head_k);   /* §4: 128^-0.5 on q^ */
-    op_update = rw(b, RAD_OP(b, "gdp_update",
-                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
-                                        RAD_INT("head_k", cfg.head_k),
-                                        RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
-                                        RAD_F64("scale", scale), RAD_F64("l2_eps", cfg.l2_eps),
-                                        RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
-                                        RAD_STR("state_form", form)),
-                             RAD_WEIGHTS(w_a_log, w_dt_bias)),
+    const bool has_lb = std::isfinite(cfg.lower_bound);
+    const RadParam pu[] = {
+        RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H), RAD_INT("head_k", cfg.head_k),
+        RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n), RAD_F64("scale", scale),
+        RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
+        RAD_STR("state_form", form), RAD_F64("lower_bound", cfg.lower_bound)
+    };
+    const RadParam pc[] = {
+        RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H), RAD_INT("head_k", cfg.head_k),
+        RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n), RAD_INT("chunk", cfg.chunk),
+        RAD_F64("scale", scale), RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("dtype", "bf16"),
+        RAD_STR("state_form", form), RAD_F64("lower_bound", cfg.lower_bound)
+    };
+    const rad_weight w_decay[2] = { w_a_log, w_dt_bias };
+    op_update = rw(b, rad_decl_op(b, "gdp_update", pu, (int)(sizeof pu / sizeof pu[0]) - (has_lb ? 0 : 1),
+                                  w_decay, 2),
                    { w.qkv, w.ab }, { w.core });
-    op_chunk = rw(b, RAD_OP(b, "gdp_chunk",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
-                                       RAD_INT("head_k", cfg.head_k),
-                                       RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
-                                       RAD_INT("chunk", cfg.chunk), RAD_F64("scale", scale),
-                                       RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("dtype", "bf16"),
-                                       RAD_STR("state_form", form)),
-                            RAD_WEIGHTS(w_a_log, w_dt_bias)),
+    op_chunk = rw(b, rad_decl_op(b, "gdp_chunk", pc, (int)(sizeof pc / sizeof pc[0]) - (has_lb ? 0 : 1),
+                                 w_decay, 2),
                   { w.qkv, w.ab }, { w.core });
 
     /* The mamba2 gate (see the header): silu(z) * o, the norm over each head's head_v, the gain,
@@ -279,7 +283,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     if (!op_ab || !op_conv || !op_update || !op_chunk || !op_onorm) return RAD_E_INVAL;
 
     const char* on = nm.f("blk.%d.gdp_out", l);
-    RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
+    if (!out.mapped) RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
     if (!out.reads_x) RAD_ARCH_TRY(q_o.declare(b, g, w.o, zd));
     RAD_ARCH_TRY(out.declare(b, nm, g, on, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
                              w.out));

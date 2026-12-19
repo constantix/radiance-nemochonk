@@ -1423,7 +1423,7 @@ int entry_store_body(const RadArgs* a, RadStream stream) {
  * to the lower expert as libref's strict `>` scan takes them. A NaN or -inf rank is never taken.
  * The weights' sum runs in round order. */
 
-enum { kSigmoid = 0, kSqrtSoftplus = 1, kSoftmax = 2 };
+enum { kSigmoid = 0, kSqrtSoftplus = 1, kSoftmax = 2, kSigmoidLogit = 3 };
 
 __device__ __forceinline__ unsigned long long ds_rank_key(float rank, int e) {
     uint32_t u = __float_as_uint(rank);
@@ -1487,7 +1487,11 @@ __device__ __forceinline__ void router_scored_run(DS_ROUTER_SCORED_PARAMS) {
                     den += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(p[i]), l));
 #pragma unroll
         for (int i = 0; i < OWN; ++i) p[i] = p[i] / den;
-    } else if (SCORE == kSigmoid) {
+    } else if (SCORE == kSigmoid || SCORE == kSigmoidLogit) {
+        if constexpr (SCORE == kSigmoidLogit) {
+#pragma unroll
+            for (int i = 0; i < OWN; ++i) bv[i] += p[i];
+        }
         float t[OWN];
 #pragma unroll
         for (int i = 0; i < OWN; ++i) t[i] = -p[i];
@@ -1507,7 +1511,8 @@ __device__ __forceinline__ void router_scored_run(DS_ROUTER_SCORED_PARAMS) {
 #pragma unroll
     for (int i = 0; i < OWN; ++i) {
         const int e = lane + 32 * i;
-        key[i] = e < ne ? ds_rank_key(p[i] + bv[i], e) : 0ull;
+        const float rk = SCORE == kSigmoidLogit ? bv[i] : p[i] + bv[i];
+        key[i] = e < ne ? ds_rank_key(rk, e) : 0ull;
     }
     unsigned long long below = ~0ull, mine = 0;
     for (int j = 0; j < k; ++j) {
@@ -1573,6 +1578,7 @@ int router_scored_body(const RadArgs* a, RadStream stream) {
     if (!sc) return R4D_NO(RAD_E_UNSUPPORTED);
     int score;
     if (!std::strcmp(sc, "sigmoid")) score = kSigmoid;
+    else if (!std::strcmp(sc, "sigmoid_logit")) score = kSigmoidLogit;
     else if (!std::strcmp(sc, "sqrtsoftplus")) score = kSqrtSoftplus;
     else if (!std::strcmp(sc, "softmax")) score = kSoftmax;
     else return R4D_NO(RAD_E_UNSUPPORTED);
@@ -1594,6 +1600,9 @@ int router_scored_body(const RadArgs* a, RadStream stream) {
         case kSigmoid:
             return router_emit<kSigmoid>(stream, lg, bias, nullptr, 0, nullptr, 0, ids, w, (int)ne,
                                          (int)k, norm, factor, ch);
+        case kSigmoidLogit:
+            return router_emit<kSigmoidLogit>(stream, lg, bias, nullptr, 0, nullptr, 0, ids, w,
+                                              (int)ne, (int)k, norm, factor, ch);
         case kSqrtSoftplus:
             return router_emit<kSqrtSoftplus>(stream, lg, bias, nullptr, 0, nullptr, 0, ids, w,
                                               (int)ne, (int)k, norm, factor, ch);
@@ -1622,6 +1631,7 @@ int router_scored_vl_body(const RadArgs* a, RadStream stream) {
     if (!sc) return R4D_NO(RAD_E_UNSUPPORTED);
     int score;
     if (!std::strcmp(sc, "sigmoid")) score = kSigmoid;
+    else if (!std::strcmp(sc, "sigmoid_logit")) score = kSigmoidLogit;
     else if (!std::strcmp(sc, "sqrtsoftplus")) score = kSqrtSoftplus;
     else if (!std::strcmp(sc, "softmax")) score = kSoftmax;
     else return R4D_NO(RAD_E_UNSUPPORTED);
@@ -1646,6 +1656,9 @@ int router_scored_vl_body(const RadArgs* a, RadStream stream) {
         case kSigmoid:
             return router_vl_emit<kSigmoid>(stream, lg, bias, vl, mask, ids, w, (int)ne, (int)k, norm,
                                             factor, ch);
+        case kSigmoidLogit:
+            return router_vl_emit<kSigmoidLogit>(stream, lg, bias, vl, mask, ids, w, (int)ne, (int)k,
+                                                 norm, factor, ch);
         case kSqrtSoftplus:
             return router_vl_emit<kSqrtSoftplus>(stream, lg, bias, vl, mask, ids, w, (int)ne, (int)k,
                                                  norm, factor, ch);

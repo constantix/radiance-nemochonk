@@ -857,6 +857,24 @@ weight is quantised in. A layer-local objective is sum_r (w_hat_r - w_r) H (w_ha
 decomposes over rows. AWQ, AutoRound and ParoQuant spend their time in D·H, and libquant sums it in
 a fixed order, so a weight converts to the same bytes on any machine and thread count.
 
+The Gram is all a Hessian-based quantiser needs, and all it keeps: a consumer that needs the
+activations themselves (a scale fit judged on held-out rows, a clipping search, a check that rows
+drawn from the Gram stand in for the real ones) has no source. `RADIANCE_CALIB_ROWS=N` makes each
+tap also keep a uniform sample of up to N of its input's rows over the whole calibration run (a
+reservoir; `RADIANCE_CALIB_ROWS_SEED` fixes the draw, default 0), written beside the Gram as
+`rows.r<rank>.<stem>.bin` under the stem of the Gram's own file (`gram.r<rank>.<stem>.bin`; an
+input with several Grams, such as attn_q / attn_k / attn_v, has a rows file under each; a
+column-split input's stem ends `.part` and its file holds that rank's columns, as its Gram does).
+`RADROWS1` is a 64-byte header with k, rank, rows stored, rows seen, domain, dtype and seed, then
+the rows (`arch/common/rad_row_reservoir.h`). `domain` means what RADGRAM2's does. Unset, a tap does
+nothing more than before. A row's place in the sample depends only on its index in the tap's stream
+and the seed, so every tap that sees the same rows keeps the same ones (layer 3's sample and
+layer 40's are the same tokens) and the sample does not change with how the corpus is cut into
+steps. A routed layer's experts are sampled per expert (`RADIANCE_CALIB_ROWS_EXPERT`, default
+`min(N, 128)`, 0 turns them off): a reservoir over the rows routed to that expert, for its down
+input and for the gate_up input of the tokens routed to it, written as
+`rows.r<rank>.<stem>.<expert>.bin` beside the per-expert Gram.
+
 ---
 
 ## 5. Placement
