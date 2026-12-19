@@ -224,8 +224,9 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             CHECK(mistrallarge5::models[rank]->g.w_bf16);
             CHECK_EQ(count_ops(b, "wres_read"), 0);
             CHECK_EQ(count_ops(b, "wres_write"), 0);
-            const int n_arw = world == 2 ? 9 : 0;
-            CHECK_EQ(count_ops(b, "wres_write_read_rmsnorm"), 10 - n_arw);
+            const int n_arw = world == 2 ? 9 : world == 4 ? 7 : 0;
+            const int extra_arw = world == 4 ? n_arw : 0;   /* 4-rank wide declares prefill fallback too */
+            CHECK_EQ(count_ops(b, "wres_write_read_rmsnorm"), world == 4 ? 10 : 10 - n_arw);
             CHECK_EQ(count_ops(b, "ar_wres_write_read_rmsnorm"), n_arw);
             CHECK_EQ(count_ops(b, "hc_enter"), 1);
             const int s = buf_named(b, "wres"), b2 = buf_named(b, "mistrallarge5_moe.shared_out");
@@ -245,9 +246,9 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
                     }
                 }
             CHECK_EQ(u2, 2);
-            CHECK_EQ(writes, 9);
-            CHECK_EQ(stream_writes, 9);
-            CHECK_EQ(second, 2);
+            CHECK_EQ(writes, 9 + extra_arw);
+            CHECK_EQ(stream_writes, 9 + extra_arw);
+            CHECK_EQ(second, world == 4 ? 3 : 2);
             /* The dense FFN is tensor-parallel (NemoChonkDense): its w1 output is this rank's
              * 12288 / world slice. */
             const int up = buf_named(b, "mistrallarge5_dense.up");
@@ -641,7 +642,8 @@ TEST(mistrallarge5_declares_and_steps_the_mtp_head) {
             /* The head reads no wide residual: the trunk's 10 junctions only (9 with the all-reduce
              * folded in at two ranks). */
             CHECK_EQ(count_ops(b, "wres_write_read_rmsnorm") +
-                         count_ops(b, "ar_wres_write_read_rmsnorm"), 10);
+                         count_ops(b, "ar_wres_write_read_rmsnorm"),
+                     world == 4 ? 17 : 10);
             const std::set<std::string> src = sources(b);
             for (const char* n : {
                      "mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_linear.weight", "mtp_norm.weight",
@@ -1015,6 +1017,91 @@ TEST(mistrallarge5_serves_tp4_mixed_group_trunk_calib_and_iqr_experts) {
             if (!use_iqr) CHECK(count_ops(b, "gram_accum_bf16") + count_ops(b, "gram_accum") >= 2);
             auto trunk = kit(b, { 1, 1 }, { 8 });
             auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, rank, 4);
+            CHECK_PASSES(b, v);
+        }
+    }
+}
+
+TEST(layer2_superopt_tp4_declare_and_run) {
+    Chonk f;
+    f.kv.m.n_embd = 5632;
+    f.kv.m.n_head = 32;
+    f.kv.m.n_ff   = 22528;
+    f.kv.set("dsa.n_heads", "8");
+    f.kv.set("gdp.n_qk_heads", "40");
+    f.kv.set("gdp.n_v_heads", "40");
+    f.kv.set("gdp.decay.lower_bound", "-20.0");
+    f.kv.set("moe.num_experts", "16");
+    f.kv.set("moe.expert_hidden_dim", "2048");
+    f.kv.set("moe.expert_latent_dim", "1536");
+    f.kv.set("moe.router_bias_space", "logit");
+    f.kv.set("mtp.dsa.n_heads", "8");
+    f.kv.set("mtp.shortcut_moe", "0");
+
+    RadArchProbe pr{};
+    REQUIRE_EQ(mistrallarge5::probe(f.meta(), &pr), RAD_OK);
+    CHECK_EQ(pr.ckpt_snap_ok, 1);
+
+    const RadParam opts[] = {
+        RAD_STR("expert-split", "width"),
+        RAD_STR("shortcut-overlap", "on"),
+    };
+    f.kv.m.options = opts;
+    f.kv.m.n_options = 2;
+
+    RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_U8, 1, 256);
+    rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    RadEncoding i8_128 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8_128.transform, "fwht128");
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+
+    for (int sc_mtp : { 0, 1 }) {
+        f.kv.set("mtp.shortcut_moe", sc_mtp ? "1" : "0");
+        for (int rank = 0; rank < 4; ++rank) {
+            RadBuilder b;
+            b.encs = {
+                { "ffn_gate_up_exps", mx },
+                { "ffn_down_exps", mx },
+                { "attn_idx_wkw", rad_enc_plain(RAD_BF16) },
+                { "gdp_out", i8_128 },
+                { "ffn_latent_out", i8_128 },
+                { "eh_proj", iq8r },
+                { "gdp_in", iq8r },
+                { "attn_qkv", iq8r },
+                { "attn_output", iq8r },
+                { "attn_idx_wq_b", iq8r },
+                { "ffn_up", iq8r },
+                { "ffn_down", iq8r },
+                { "ffn_latent_in", iq8r },
+                { "ffn_up_shexp", iq8r },
+                { "ffn_down_shexp", iq8r },
+                { "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) },
+                { "", rad_enc_plain(RAD_BF16) },
+            };
+            RadBuildCtx ctx = build_ctx(rank, 4);
+            ctx.max_spec = 2;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const auto& m = *mistrallarge5::models[rank];
+            CHECK(m.moe_cfg.width_split);
+            CHECK_EQ(m.moe_cfg.n_expert, (int64_t)16);
+            CHECK(m.moe_cfg.shard_fc2);
+            CHECK(m.mtp_moe_cfg.shard_fc2);
+            CHECK(!m.mtp_moe_cfg.lane1_routed);
+            CHECK(m.mtp.op_eh_ag != 0);
+            CHECK(m.lane1_overlap);
+            CHECK(count_ops(b, "ar_wres_write_read_rmsnorm_had_quant_i8g") > 0);
+            CHECK(count_ops(b, "wres_write_read_rmsnorm_had_quant_i8g") > 0);
+            CHECK(count_ops(b, "relu2_clamped_had_quant_i8g") > 0);
+            CHECK_EQ(count_ops(b, "rmsnorm_quant_fp8"), 0);
+
+            auto trunk = kit(b, {}, { 8 });
+            const int32_t ckpt_cu[3] = { 0, 4, 8 };
+            trunk->b.ckpt_cut = 4;
+            trunk->b.ckpt_cu = ckpt_cu;
+            auto his = history_pass(b, *trunk);
+            auto r2 = round_pass(b, 1, 2);
+            auto v = run_passes(b, mistrallarge5::step, { trunk.get(), his.get(), r2.get() }, rank, 4);
             CHECK_PASSES(b, v);
         }
     }

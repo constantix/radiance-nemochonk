@@ -146,6 +146,8 @@ struct GdpQ {
     rad_weight w_ab = 0, w_conv = 0, w_a_log = 0, w_dt_bias = 0, w_gain = 0;
     rad_op     op_ab = 0, op_conv = 0, op_update = 0, op_chunk = 0;
     rad_op     op_onorm = 0, op_ar = 0;
+    rad_op     op_pf_out = 0, op_pf_out_v = 0;
+    int64_t    pf_out_v_rows = 2, pf_out_seqs = 4;
     /* Set before declare when the caller reduces `w.out` itself (a fused residual write). */
     bool       own_reduce = true;
 
@@ -160,12 +162,12 @@ struct GdpQ {
         w->core = decl_b(b, nm.f("gdp_core"), RAD_BF16, { T, c.z_dim() });
         w->o.x  = decl_b(b, nm.f("gdp_o"),    RAD_BF16, { T, c.z_dim() });
         if (!w->in || !w->ab || !w->qkv || !w->core || !w->o.x) return RAD_E_INVAL;
-        return w->o.declare_qs(b, nm, g, "gdp_o", c.z_dim(), 0, i8, !i8, g8);
+        return w->o.declare_pair(b, nm, g, "gdp_o", c.z_dim(), 0, i8, g8, "had_quant_act_i8g");
     }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
-    void step(RadCtx* c, const RadBatch* batch) const;
+    void step(RadCtx* c, const RadBatch* batch, bool allow_pf = true) const;
 };
 
 inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -284,7 +286,9 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 
     const char* on = nm.f("blk.%d.gdp_out", l);
     if (!out.mapped) RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
-    if (!out.reads_x) RAD_ARCH_TRY(q_o.declare(b, g, w.o, zd));
+    const bool out_bf16 =
+        out.reads_x && !(w.o.q8_fed && out.probed_i8 && out.probed_g8 == w.o.g8);
+    if (!out_bf16) RAD_ARCH_TRY(q_o.declare(b, g, w.o, zd));
     RAD_ARCH_TRY(out.declare(b, nm, g, on, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
                              w.out));
     if (own_reduce && g.world > 1) {
@@ -294,7 +298,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     return RAD_OK;
 }
 
-inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
+inline void GdpQ::step(RadCtx* c, const RadBatch* batch, bool allow_pf) const {
     const RadKVGroupBatch *st = kv_batch(batch, kv_state), *cv = kv_batch(batch, kv_conv);
     if (!st || !cv || !st->state_index || !cv->state_index) {
         rad_step_fail(c, "mistrallarge5 GDP requires recurrent and convolution state indices");
@@ -313,7 +317,31 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
      * arrays are offset; token operands are not, since cu offsets are absolute. */
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
-    for (int verify = 1; verify >= 0; --verify) {
+    const int64_t P = S - D, ck = batch->ckpt_cut;
+    const bool ck_split = P == 1 && D == 0 && ck > 0 && ck < T && batch->ckpt_cu;
+    if (ck_split) {
+        for (int64_t p = 0; p < 2; ++p) {
+            const int64_t rows = p == 0 ? ck : T;
+            const RadOperand cu = praw(batch->ckpt_cu + p, RAD_I32, 2);
+            const RadOperand init =
+                praw(p == 0 ? batch->ctx_lens : batch->positions + ck, RAD_I32, 1);
+            RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
+                        kv_cache(kv_conv, layer), cu, RAD_NONE,
+                        praw(cv->state_index, RAD_I32, 1), init, RAD_NONE,
+                        brows(w.qkv, rows));
+            const RadOperand q = bcol(w.qkv, 0, qd, rows), k = bcol(w.qkv, qd, kd, rows),
+                             v = bcol(w.qkv, qd + kd, vd, rows), a = bcol(w.ab, 0, H, rows),
+                             bb = bcol(w.ab, H, H * cfg.householder, rows);
+            const RadOperand idx = praw2(st->state_index, RAD_I32, 1, pitch);
+            RAD_ISSUE_N(c, op_chunk, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
+                        kv_cache(kv_state, layer), idx, cu, init, brows(w.core, rows));
+            if (p == 0) {
+                rad_ckpt_snap(c, kv_state, layer);
+                rad_ckpt_snap(c, kv_conv, layer);
+            }
+        }
+    }
+    for (int verify = 1; !ck_split && verify >= 0; --verify) {
         const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
         if (!seqs) continue;
         const RadOperand cu = praw(batch->cu_seqlens + seq0, RAD_I32, seqs + 1);
@@ -327,10 +355,13 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
                          v = bcol(w.qkv, qd + kd, vd, rows), a = bcol(w.ab, 0, H, rows),
                          bb = bcol(w.ab, H, H * cfg.householder, rows);
         const RadOperand idx = praw2(st->state_index + seq0 * pitch, RAD_I32, seqs, pitch);
-        if (verify)
+        if (verify) {
+            if (allow_pf && P == 0 && seqs <= pf_out_seqs)
+                prefetch_beside(c, op_pf_out_v && T >= pf_out_v_rows ? op_pf_out_v : op_pf_out,
+                                out.w, T);
             RAD_ISSUE_N(c, op_update, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
                         kv_cache(kv_state, layer), idx, cu, accepted, init, brows(w.core, rows));
-        else
+        } else
             RAD_ISSUE_N(c, op_chunk, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
                         kv_cache(kv_state, layer), idx, cu, init, brows(w.core, rows));
     }

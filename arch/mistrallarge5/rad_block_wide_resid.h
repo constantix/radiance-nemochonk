@@ -119,6 +119,10 @@ struct WideRead {
     }
     /* The junction can fuse this port: its norm writes a bf16 plane alone, with no `1 + w`. */
     bool fusable(const Geom& g) const { return !out.cq() && !out.cs() && g.wadd == 0.0f; }
+    bool fusable_hq8(const Geom& g) const {
+        return out.q8_fed && out.q8_rot && out.q8 && out.s8 &&
+               (out.g8 == 128 || out.g8 == 256) && g.n_embd % out.g8 == 0 && g.wadd == 0.0f;
+    }
     rad_buf y() const { return out.x; }
     int declare_ops(RadBuilder* b, const Geom& g) {
         op_read = rw(b, RAD_OP(b, "wres_read",
@@ -245,12 +249,21 @@ struct WideJunction {
     const WideWrite*   w = nullptr;
     const WideRead*    r[2] = {};
     const WideReadout* ro = nullptr;
+    Geom   gm{};
     rad_op op = 0;       /* the fused form, or 0 */
     rad_op op_red = 0;   /* the all_reduce of the write's `red` in front, or 0 */
-    rad_op op_arw = 0;   /* ar_wres_write_read_rmsnorm: the reduction and the fused form at once */
+    rad_op op_arw = 0;   /* ar_wres_write_read_rmsnorm[_had_quant_i8g]: reduction + fused form */
     rad_buf red = 0, red2 = 0;   /* the summed branch, and the write's other one (or 0) */
     int64_t red_done = 0;        /* WideWrite::red_done */
-    int64_t n_embd = 0;
+    int64_t n_embd = 0, arw_rows = 0, q_group = 0;
+    bool    hq8 = false;
+
+    bool takes_arw(int64_t T) const {
+        if (!op_arw || T < 1 || T > arw_rows || T <= red_done) return false;
+        if (gm.world == 2) return ar_wire_is_exact(gm, T);
+        if (gm.world == 4) return gm.wire_exact || T * n_embd * 2 < gm.wire_min_bytes;
+        return false;
+    }
 
     /* `rd1` with `rd0` only; `out` (the readout) alone. Declared where step() issues it. */
     int declare(RadBuilder* b, const Geom& g, const WideResid::Config& c, WideWrite* wr,
@@ -259,6 +272,10 @@ struct WideJunction {
         r[0] = rd0;
         r[1] = rd1;
         ro = out;
+        gm = g;
+        op = op_red = op_arw = 0;
+        arw_rows = q_group = 0;
+        hq8 = false;
         if ((rd0 != nullptr) == (out != nullptr) || (rd1 && !rd0)) return RAD_E_INVAL;
         n_embd = g.n_embd;
         red = wr && g.world > 1 ? wr->red : 0;
@@ -267,7 +284,10 @@ struct WideJunction {
         red_done = red ? wr->red_done : 0;
         const bool fuse = (!rd0 || rd0->fusable(g)) && (!rd1 || rd1->fusable(g)) &&
                           (!out || g.wadd == 0.0f);
-        if (!fuse) {
+        const bool fuse_q8 = !fuse && rd0 && !out && rd0->fusable_hq8(g) &&
+                             (!rd1 || (rd1->fusable_hq8(g) && rd1->out.g8 == rd0->out.g8)) &&
+                             rad_op_declared(b, "wres_write_read_rmsnorm_had_quant_i8g");
+        if (!fuse && !fuse_q8) {
             if (red) {
                 op_red = decl_all_reduce(b, g, red);
                 if (!op_red) return RAD_E_INVAL;
@@ -278,60 +298,92 @@ struct WideJunction {
             if (out) RAD_ARCH_TRY(out->declare_ops(b, g));
             return RAD_OK;
         }
+        hq8 = fuse_q8;
+        q_group = hq8 ? rd0->out.g8 : 0;
+        const char* op_name = hq8 ? "wres_write_read_rmsnorm_had_quant_i8g"
+                                  : "wres_write_read_rmsnorm";
+        const char* arw_name = hq8 ? "ar_wres_write_read_rmsnorm_had_quant_i8g"
+                                   : "ar_wres_write_read_rmsnorm";
         const rad_buf S = rd0 ? rd0->S : out->S;
         std::vector<RadParam> ps = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                      RAD_INT("streams", c.streams), RAD_F64("eps", g.eps),
                                      RAD_STR("dtype", "bf16") };
+        if (hq8) ps.push_back(RAD_INT("group", q_group));
         if (wr) ps.push_back(RAD_F64("max_forget", c.max_forget));
         std::vector<rad_weight> ws;
         if (wr) { ws.push_back(wr->wl); ws.push_back(wr->rl); }
         if (rd0) { ws.push_back(rd0->logit); ws.push_back(rd0->gain); }
         else     { ws.push_back(out->logit); ws.push_back(out->gain); }
         if (rd1) { ws.push_back(rd1->logit); ws.push_back(rd1->gain); }
-        /* The reduction folded in, where a device library serves it (two ranks): x = the summed
-         * branch in u's place, the other branch (replicated) in u2's. */
-        if (red && g.world == 2 && !red_done && rad_op_declared(b, "ar_wres_write_read_rmsnorm")) {
+        auto push_port_outs = [&](std::vector<rad_buf>& outs) {
+            outs.push_back(rd0 ? rd0->y() : out->out);
+            if (hq8) { outs.push_back(rd0->out.q8); outs.push_back(rd0->out.s8); }
+            if (rd1) {
+                outs.push_back(rd1->y());
+                if (hq8) { outs.push_back(rd1->out.q8); outs.push_back(rd1->out.s8); }
+            }
+        };
+
+        /* The reduction folded in, where a device library serves it (two or four ranks): x = the
+         * summed branch in u's place, the other branch (replicated) in u2's. */
+        if (red && !red_done && (g.world == 2 || g.world == 4) && rad_op_declared(b, arw_name)) {
+            const int64_t cap = g.world == 2
+                ? g.max_tok
+                : std::min<int64_t>(g.max_tok, std::max<int64_t>(ar_wide_write_rows(g), 64));
             std::vector<RadParam> pa = ps;
+            pa[0] = RAD_RANGE("M", 1, cap);
             pa.push_back(RAD_INT("world_size", g.world));
-            op_arw = rad_decl_op_optional(b, "ar_wres_write_read_rmsnorm", pa.data(),
-                                          (int)pa.size(), ws.data(), (int)ws.size());
+            op_arw = rad_decl_op_optional(b, arw_name, pa.data(), (int)pa.size(), ws.data(),
+                                          (int)ws.size());
             if (op_arw) {
+                arw_rows = cap;
                 std::vector<rad_buf> in = { red }, outs = { red, S };
                 if (red2) in.push_back(red2);
                 in.push_back(S);
-                outs.push_back(rd0 ? rd0->y() : out->out);
-                if (rd1) outs.push_back(rd1->y());
+                push_port_outs(outs);
                 rad_op_reads(b, op_arw, in.data(), (int)in.size());
                 rad_op_writes(b, op_arw, outs.data(), (int)outs.size());
-                return RAD_OK;
+                if (g.world == 2 && g.wire_exact && cap == g.max_tok) return RAD_OK;
             }
         }
         if (red) {
             op_red = decl_all_reduce(b, g, red);
             if (!op_red) return RAD_E_INVAL;
         }
-        op = rad_decl_op(b, "wres_write_read_rmsnorm", ps.data(), (int)ps.size(), ws.data(),
-                         (int)ws.size());
+        op = rad_decl_op(b, op_name, ps.data(), (int)ps.size(), ws.data(), (int)ws.size());
         std::vector<rad_buf> in, outs;
         if (wr) { in.push_back(wr->u); if (wr->u2) in.push_back(wr->u2); }
         in.push_back(S);
         if (wr) outs.push_back(S);
-        outs.push_back(rd0 ? rd0->y() : out->out);
-        if (rd1) outs.push_back(rd1->y());
+        push_port_outs(outs);
         if (!op) return RAD_E_INVAL;
         rad_op_reads(b, op, in.data(), (int)in.size());
         rad_op_writes(b, op, outs.data(), (int)outs.size());
         return RAD_OK;
     }
     void step(RadCtx* c, int64_t T) const {
-        if (op_arw) {
+        if (takes_arw(T)) {
             const rad_buf S = r[0] ? r[0]->S : ro->S;
             const rad_buf y0 = r[0] ? r[0]->y() : ro->out;
-            RAD_ISSUE_N(c, op_arw, T, brows(red, T), red2 ? brows(red2, T) : RAD_NONE,
-                        RAD_W(w->wl), RAD_W(w->rl), brows(S, T),
-                        RAD_W(r[0] ? r[0]->logit : ro->logit), RAD_W(r[0] ? r[0]->gain : ro->gain),
-                        brows(y0, T), r[1] ? RAD_W(r[1]->logit) : RAD_NONE,
-                        r[1] ? RAD_W(r[1]->gain) : RAD_NONE, r[1] ? brows(r[1]->y(), T) : RAD_NONE);
+            if (hq8) {
+                RAD_ISSUE_N(c, op_arw, T, brows(red, T), red2 ? brows(red2, T) : RAD_NONE,
+                            RAD_W(w->wl), RAD_W(w->rl), brows(S, T),
+                            RAD_W(r[0]->logit), RAD_W(r[0]->gain), brows(y0, T),
+                            brows(r[0]->out.q8, T), brows(r[0]->out.s8, T),
+                            r[1] ? RAD_W(r[1]->logit) : RAD_NONE,
+                            r[1] ? RAD_W(r[1]->gain) : RAD_NONE,
+                            r[1] ? brows(r[1]->y(), T) : RAD_NONE,
+                            r[1] ? brows(r[1]->out.q8, T) : RAD_NONE,
+                            r[1] ? brows(r[1]->out.s8, T) : RAD_NONE);
+            } else {
+                RAD_ISSUE_N(c, op_arw, T, brows(red, T), red2 ? brows(red2, T) : RAD_NONE,
+                            RAD_W(w->wl), RAD_W(w->rl), brows(S, T),
+                            RAD_W(r[0] ? r[0]->logit : ro->logit),
+                            RAD_W(r[0] ? r[0]->gain : ro->gain),
+                            brows(y0, T), r[1] ? RAD_W(r[1]->logit) : RAD_NONE,
+                            r[1] ? RAD_W(r[1]->gain) : RAD_NONE,
+                            r[1] ? brows(r[1]->y(), T) : RAD_NONE);
+            }
             return;
         }
         if (op_red && T > red_done) RAD_ISSUE_N(c, op_red, T * n_embd, brows(red, T), RAD_NONE);
@@ -344,6 +396,19 @@ struct WideJunction {
         }
         const rad_buf S = r[0] ? r[0]->S : ro->S;
         const rad_buf y0 = r[0] ? r[0]->y() : ro->out;
+        if (hq8) {
+            RAD_ISSUE_N(c, op, T, w ? brows(w->u, T) : RAD_NONE,
+                        w && w->u2 ? brows(w->u2, T) : RAD_NONE, w ? RAD_W(w->wl) : RAD_NONE,
+                        w ? RAD_W(w->rl) : RAD_NONE, brows(S, T),
+                        RAD_W(r[0]->logit), RAD_W(r[0]->gain), brows(y0, T),
+                        brows(r[0]->out.q8, T), brows(r[0]->out.s8, T),
+                        r[1] ? RAD_W(r[1]->logit) : RAD_NONE,
+                        r[1] ? RAD_W(r[1]->gain) : RAD_NONE,
+                        r[1] ? brows(r[1]->y(), T) : RAD_NONE,
+                        r[1] ? brows(r[1]->out.q8, T) : RAD_NONE,
+                        r[1] ? brows(r[1]->out.s8, T) : RAD_NONE);
+            return;
+        }
         RAD_ISSUE_N(c, op, T, w ? brows(w->u, T) : RAD_NONE,
                     w && w->u2 ? brows(w->u2, T) : RAD_NONE, w ? RAD_W(w->wl) : RAD_NONE,
                     w ? RAD_W(w->rl) : RAD_NONE, brows(S, T),

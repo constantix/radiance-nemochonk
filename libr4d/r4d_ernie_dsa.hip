@@ -491,7 +491,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
  * batch of kSel2U * 256 keys with two barriers instead of about five per 256. */
 constexpr int kSel2U = 16;
 
-__global__ __launch_bounds__(kSelThreads) void dsa_token_select_batched_kernel(
+__device__ __forceinline__ void dsa_token_select_batched_body(
     const float* __restrict__ scores, const int32_t* __restrict__ bt,
     const int32_t* __restrict__ pos, const int32_t* __restrict__ cu,
     int32_t* __restrict__ slots, int32_t* __restrict__ length,
@@ -673,6 +673,19 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_batched_kernel(
     const uint32_t total_out = wbase;
     for (int i = t + (int)total_out; i < topk + win; i += kSelThreads) ou[i] = -1;
     if (t == 0) length[(long)m * len_s] = (int32_t)total_out;
+}
+
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kSelThreads) void dsa_token_select_batched_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt,
+    const int32_t* __restrict__ pos, const int32_t* __restrict__ cu,
+    int32_t* __restrict__ slots, int32_t* __restrict__ length,
+    int nb, int bs, int topk, int win, int nseq, int s_cols,
+    long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s, int cap) {
+    if (CH::on) r4d_chain_wait();
+    dsa_token_select_batched_body(scores, bt, pos, cu, slots, length, nb, bs, topk, win, nseq,
+                                  s_cols, s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s, cap);
+    if (CH::on) r4d_chain_done();
 }
 
 /* ====================================================================== mla_attn_sparse */
@@ -1323,7 +1336,7 @@ __device__ __forceinline__ uint32_t sp_key(const float* sc, const int32_t* tb, i
     return dsa_keyof(sc ? sc[tok] : 0.0f, slot);
 }
 
-__global__ __launch_bounds__(kSpThreads) void dsa_sel_init_kernel(
+__device__ __forceinline__ void dsa_sel_init_body(
     const float* __restrict__ scores, const int32_t* __restrict__ pos,
     const int32_t* __restrict__ cu, uint32_t* __restrict__ ws, long stride,
     int nb, int bs, int topk, int win, int nseq, int s_cols, long pos_s, long cu_s, int row0) {
@@ -1350,9 +1363,20 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_init_kernel(
     st[7] = 0u;
 }
 
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_init_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, uint32_t* __restrict__ ws, long stride,
+    int nb, int bs, int topk, int win, int nseq, int s_cols, long pos_s, long cu_s, int row0) {
+    if (CH::on) r4d_chain_wait();
+    dsa_sel_init_body(scores, pos, cu, ws, stride, nb, bs, topk, win, nseq, s_cols, pos_s, cu_s,
+                      row0);
+    if (CH::on) r4d_chain_done();
+}
+
 /* Pass `sh` of the radix: this chunk's histogram of the digit, over the keys that match the
  * threshold prefix found so far. */
-__global__ __launch_bounds__(kSpThreads) void dsa_sel_hist_kernel(
+__device__ __forceinline__ void dsa_sel_hist_body(
     const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
     long stride, long cmax, int bs, long bt_rs, long bt_cs, long s_ld, int sh) {
     __shared__ uint32_t h[256];
@@ -1381,8 +1405,17 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_hist_kernel(
     ws[(long)m * stride + kSpState + (long)c * 256 + t] = h[t];
 }
 
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_hist_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
+    long stride, long cmax, int bs, long bt_rs, long bt_cs, long s_ld, int sh) {
+    if (CH::on) r4d_chain_wait();
+    dsa_sel_hist_body(scores, bt, ws, stride, cmax, bs, bt_rs, bt_cs, s_ld, sh);
+    if (CH::on) r4d_chain_done();
+}
+
 /* The bin of pass `sh` that holds the topk-th key, from the chunk histograms. */
-__global__ __launch_bounds__(kSpThreads) void dsa_sel_choose_kernel(
+__device__ __forceinline__ void dsa_sel_choose_body(
     uint32_t* __restrict__ ws, long stride, int sh) {
     __shared__ uint32_t tot[256], suf[256], wsum[kSelWaves];
     const int m = (int)blockIdx.x, t = (int)threadIdx.x;
@@ -1410,8 +1443,16 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_choose_kernel(
     }
 }
 
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_choose_kernel(
+    uint32_t* __restrict__ ws, long stride, int sh) {
+    if (CH::on) r4d_chain_wait();
+    dsa_sel_choose_body(ws, stride, sh);
+    if (CH::on) r4d_chain_done();
+}
+
 /* Hi and tie counts per chunk. */
-__global__ __launch_bounds__(kSpThreads) void dsa_sel_cnt_kernel(
+__device__ __forceinline__ void dsa_sel_cnt_body(
     const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
     long stride, long cmax, int topk, int bs, long bt_rs, long bt_cs, long s_ld) {
     __shared__ uint32_t ch_h, ch_e;
@@ -1448,8 +1489,17 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_cnt_kernel(
     if (t == 0) { cnt_h[c] = ch_h; cnt_e[c] = ch_e; }
 }
 
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_cnt_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
+    long stride, long cmax, int topk, int bs, long bt_rs, long bt_cs, long s_ld) {
+    if (CH::on) r4d_chain_wait();
+    dsa_sel_cnt_body(scores, bt, ws, stride, cmax, topk, bs, bt_rs, bt_cs, s_ld);
+    if (CH::on) r4d_chain_done();
+}
+
 /* Exclusive scan of the chunk counts (one thread, cmax entries); n_hi is the row's hi total. */
-__global__ __launch_bounds__(kSpThreads) void dsa_sel_scan_kernel(
+__device__ __forceinline__ void dsa_sel_scan_body(
     uint32_t* __restrict__ ws, long stride, long cmax) {
     const int m = (int)blockIdx.x;
     if (threadIdx.x != 0) return;
@@ -1467,8 +1517,16 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_scan_kernel(
     st[7] = ah;
 }
 
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_scan_kernel(
+    uint32_t* __restrict__ ws, long stride, long cmax) {
+    if (CH::on) r4d_chain_wait();
+    dsa_sel_scan_body(ws, stride, cmax);
+    if (CH::on) r4d_chain_done();
+}
+
 /* Slots: the chunk's hi keys at its offset, its tie keys at the offset within the tie group. */
-__global__ __launch_bounds__(kSpThreads) void dsa_sel_write_kernel(
+__device__ __forceinline__ void dsa_sel_write_body(
     const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
     long stride, long cmax, int topk, int bs, long bt_rs, long bt_cs, long s_ld,
     int32_t* __restrict__ slots, long o_ld) {
@@ -1536,8 +1594,18 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_write_kernel(
     }
 }
 
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_write_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
+    long stride, long cmax, int topk, int bs, long bt_rs, long bt_cs, long s_ld,
+    int32_t* __restrict__ slots, long o_ld) {
+    if (CH::on) r4d_chain_wait();
+    dsa_sel_write_body(scores, bt, ws, stride, cmax, topk, bs, bt_rs, bt_cs, s_ld, slots, o_ld);
+    if (CH::on) r4d_chain_done();
+}
+
 /* The output tail: the slots beyond the selected count are -1, and the length is written. */
-__global__ __launch_bounds__(kSpThreads) void dsa_sel_fin_kernel(
+__device__ __forceinline__ void dsa_sel_fin_body(
     uint32_t* __restrict__ ws, long stride, long cmax, int topk, int32_t* __restrict__ slots,
     int32_t* __restrict__ length, long o_ld, long len_s) {
     const int m = (int)blockIdx.x, t = (int)threadIdx.x;
@@ -1550,7 +1618,17 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_fin_kernel(
     if (t == 0) length[(long)m * len_s] = (int32_t)total;
 }
 
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_fin_kernel(
+    uint32_t* __restrict__ ws, long stride, long cmax, int topk, int32_t* __restrict__ slots,
+    int32_t* __restrict__ length, long o_ld, long len_s) {
+    if (CH::on) r4d_chain_wait();
+    dsa_sel_fin_body(ws, stride, cmax, topk, slots, length, o_ld, len_s);
+    if (CH::on) r4d_chain_done();
+}
+
 /* The split pipeline (dsa_sel_*_kernel) for one batch of rows; see the kernels above. */
+template <class CH = R4dUnchained>
 static int select_split_launch(const RadArgs* a, RadStream s, const float* scores,
                                const int32_t* bt, const int32_t* pos, const int32_t* cu,
                                int32_t* slots, int32_t* length, int nb, int bs, int topk, int win,
@@ -1559,27 +1637,30 @@ static int select_split_launch(const RadArgs* a, RadStream s, const float* score
     const long cmax   = sp_cmax(nb, bs);
     const long stride = sp_stride(cmax);
     uint32_t* ws      = (uint32_t*)a->scratch;
-    int rc = R4D_EMIT(s, dsa_sel_init_kernel, dim3((unsigned)M), dim3(kSpThreads), 0, scores,
+    int rc = R4D_EMIT(s, (dsa_sel_init_kernel<CH>), dim3((unsigned)M), dim3(kSpThreads), 0, scores,
                       pos, cu, ws, stride, nb, bs, topk, win, nseq, s_cols, pos_s, cu_s, row0);
     if (rc != RAD_OK) return rc;
     for (int sh = 24; sh >= 0; sh -= 8) {
-        rc = R4D_EMIT(s, dsa_sel_hist_kernel, dim3((unsigned)cmax, (unsigned)M), dim3(kSpThreads),
-                      0, scores, bt, ws, stride, cmax, bs, bt_rs, bt_cs, s_ld, sh);
-        if (rc != RAD_OK) return rc;
-        rc = R4D_EMIT(s, dsa_sel_choose_kernel, dim3((unsigned)M), dim3(kSpThreads), 0, ws, stride,
+        rc = R4D_EMIT(s, (dsa_sel_hist_kernel<CH>), dim3((unsigned)cmax, (unsigned)M),
+                      dim3(kSpThreads), 0, scores, bt, ws, stride, cmax, bs, bt_rs, bt_cs, s_ld,
                       sh);
         if (rc != RAD_OK) return rc;
+        rc = R4D_EMIT(s, (dsa_sel_choose_kernel<CH>), dim3((unsigned)M), dim3(kSpThreads), 0, ws,
+                      stride, sh);
+        if (rc != RAD_OK) return rc;
     }
-    rc = R4D_EMIT(s, dsa_sel_cnt_kernel, dim3((unsigned)cmax, (unsigned)M), dim3(kSpThreads), 0,
-                  scores, bt, ws, stride, cmax, topk, bs, bt_rs, bt_cs, s_ld);
+    rc = R4D_EMIT(s, (dsa_sel_cnt_kernel<CH>), dim3((unsigned)cmax, (unsigned)M), dim3(kSpThreads),
+                  0, scores, bt, ws, stride, cmax, topk, bs, bt_rs, bt_cs, s_ld);
     if (rc != RAD_OK) return rc;
-    rc = R4D_EMIT(s, dsa_sel_scan_kernel, dim3((unsigned)M), dim3(kSpThreads), 0, ws, stride, cmax);
+    rc = R4D_EMIT(s, (dsa_sel_scan_kernel<CH>), dim3((unsigned)M), dim3(kSpThreads), 0, ws, stride,
+                  cmax);
     if (rc != RAD_OK) return rc;
-    rc = R4D_EMIT(s, dsa_sel_write_kernel, dim3((unsigned)cmax, (unsigned)M), dim3(kSpThreads), 0,
-                  scores, bt, ws, stride, cmax, topk, bs, bt_rs, bt_cs, s_ld, slots, o_ld);
+    rc = R4D_EMIT(s, (dsa_sel_write_kernel<CH>), dim3((unsigned)cmax, (unsigned)M),
+                  dim3(kSpThreads), 0, scores, bt, ws, stride, cmax, topk, bs, bt_rs, bt_cs, s_ld,
+                  slots, o_ld);
     if (rc != RAD_OK) return rc;
-    return R4D_EMIT(s, dsa_sel_fin_kernel, dim3((unsigned)M), dim3(kSpThreads), 0, ws, stride,
-                    cmax, topk, slots, length, o_ld, len_s);
+    return R4D_EMIT(s, (dsa_sel_fin_kernel<CH>), dim3((unsigned)M), dim3(kSpThreads), 0, ws,
+                    stride, cmax, topk, slots, length, o_ld, len_s);
 }
 
 /* The engine sizes scratch from the op's params alone (no tensors), so this is sized for the
@@ -1637,39 +1718,53 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
     int cap = (M <= kSelMaxM) ? select_lds_cap() : 0;
     if ((long)cap > sc_lim) cap = (int)sc_lim;
 
+    /* The chained form at decode and verify heights. */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+
     /* NemoChonk with scratch: the row over many blocks; without, the single-block kernel. */
-    if (batched && sel_split(M, (long)bt->shape[1], bs, win) && a->scratch &&
+    if (batched && scores && sel_split(M, (long)bt->shape[1], bs, win) && a->scratch &&
         a->scratch_bytes >= M * sp_stride(sp_cmax((long)bt->shape[1], bs)) * 4) {
         for (long g0 = 0; g0 < M; g0 += kSpGroup) {
             const long gm = std::min(M - g0, (long)kSpGroup);
-            const int rc = select_split_launch(
-                a, s, scores ? (const float*)scores->data + g0 * (long)scores->stride[0] : nullptr,
-                (const int32_t*)bt->data, (const int32_t*)pos->data, (const int32_t*)cu->data,
-                (int32_t*)slots->data + g0 * (long)slots->stride[0],
-                (int32_t*)length->data + g0 * (long)length->stride[0], (int)bt->shape[1], (int)bs,
-                (int)topk, (int)win, (int)bt->shape[0], scores ? (int)scores->shape[1] : 0,
-                scores ? (long)scores->stride[0] : 0l, (long)bt->stride[0], (long)bt->stride[1],
-                (long)slots->stride[0], (long)pos->stride[0], (long)cu->stride[0],
-                (long)length->stride[0], gm, (int)g0);
+            const int rc = chain
+                ? select_split_launch<r4dchain>(
+                    a, s, scores ? (const float*)scores->data + g0 * (long)scores->stride[0] : nullptr,
+                    (const int32_t*)bt->data, (const int32_t*)pos->data, (const int32_t*)cu->data,
+                    (int32_t*)slots->data + g0 * (long)slots->stride[0],
+                    (int32_t*)length->data + g0 * (long)length->stride[0], (int)bt->shape[1], (int)bs,
+                    (int)topk, (int)win, (int)bt->shape[0], scores ? (int)scores->shape[1] : 0,
+                    scores ? (long)scores->stride[0] : 0l, (long)bt->stride[0], (long)bt->stride[1],
+                    (long)slots->stride[0], (long)pos->stride[0], (long)cu->stride[0],
+                    (long)length->stride[0], gm, (int)g0)
+                : select_split_launch<R4dUnchained>(
+                    a, s, scores ? (const float*)scores->data + g0 * (long)scores->stride[0] : nullptr,
+                    (const int32_t*)bt->data, (const int32_t*)pos->data, (const int32_t*)cu->data,
+                    (int32_t*)slots->data + g0 * (long)slots->stride[0],
+                    (int32_t*)length->data + g0 * (long)length->stride[0], (int)bt->shape[1], (int)bs,
+                    (int)topk, (int)win, (int)bt->shape[0], scores ? (int)scores->shape[1] : 0,
+                    scores ? (long)scores->stride[0] : 0l, (long)bt->stride[0], (long)bt->stride[1],
+                    (long)slots->stride[0], (long)pos->stride[0], (long)cu->stride[0],
+                    (long)length->stride[0], gm, (int)g0);
             if (rc != RAD_OK) return rc;
         }
         return RAD_OK;
     }
     if (batched) {
-        return R4D_EMIT(s, dsa_token_select_batched_kernel, dim3((unsigned)M), dim3(kSelThreads),
-                        (size_t)cap * sizeof(uint32_t),
-                        scores ? (const float*)scores->data : nullptr,
-                        (const int32_t*)bt->data, (const int32_t*)pos->data,
-                        (const int32_t*)cu->data, (int32_t*)slots->data, (int32_t*)length->data,
-                        (int)bt->shape[1], (int)bs, (int)topk, (int)win, (int)bt->shape[0],
-                        scores ? (int)scores->shape[1] : 0,
-                        scores ? (long)scores->stride[0] : 0l,
-                        (long)bt->stride[0], (long)bt->stride[1], (long)slots->stride[0],
-                        (long)pos->stride[0], (long)cu->stride[0], (long)length->stride[0], cap);
+#define TOKEN_SELECT_BATCHED_LAUNCH(CH)                                                          \
+    R4D_EMIT(s, dsa_token_select_batched_kernel<CH>, dim3((unsigned)M), dim3(kSelThreads),       \
+             (size_t)cap * sizeof(uint32_t),                                                     \
+             scores ? (const float*)scores->data : nullptr,                                      \
+             (const int32_t*)bt->data, (const int32_t*)pos->data,                                \
+             (const int32_t*)cu->data, (int32_t*)slots->data, (int32_t*)length->data,            \
+             (int)bt->shape[1], (int)bs, (int)topk, (int)win, (int)bt->shape[0],                 \
+             scores ? (int)scores->shape[1] : 0,                                                 \
+             scores ? (long)scores->stride[0] : 0l,                                              \
+             (long)bt->stride[0], (long)bt->stride[1], (long)slots->stride[0],                   \
+             (long)pos->stride[0], (long)cu->stride[0], (long)length->stride[0], cap)
+        return chain ? TOKEN_SELECT_BATCHED_LAUNCH(r4dchain)
+                     : TOKEN_SELECT_BATCHED_LAUNCH(R4dUnchained);
+#undef TOKEN_SELECT_BATCHED_LAUNCH
     }
-
-    /* The chained form at decode and verify heights. */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
 #define TOKEN_SELECT_LAUNCH(CH)                                                                  \
     R4D_EMIT(s, dsa_token_select_kernel<CH>, dim3((unsigned)M), dim3(kSelThreads),               \
              (size_t)cap * sizeof(uint32_t),                                                     \

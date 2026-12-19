@@ -2233,26 +2233,33 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                        {w.eff.q, w.eff.s, b_gram_dn}, {b_gram_dn});
         }
         /* One launch per expert over its run of sorted rows, into its square of the scratch.
-         * Transient: it is copied to the host before the next op is issued. */
-        b_gram_dne = decl_b(b, nm.f("blk.%d.gram_dn_experts", l), RAD_F32,
-                            {c.n_expert * c.n_ff_exp, c.n_ff_exp});
-        if (calib_bf16())
-            op_gram_dne = rw(b, RAD_OP(b, "gram_accum",
-                                RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
-                                           RAD_INT("n", c.n_ff_exp),
-                                           RAD_INT("group", RAD_SCALE_GROUP),
-                                           RAD_STR("dtype", "bf16")),
-                                RAD_NOWEIGHTS),
-                             {w.eff.x, b_gram_dne}, {b_gram_dne});
-        else
-            op_gram_dne = rw(b, RAD_OP(b, "gram_accum",
-                                RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
-                                           RAD_INT("n", c.n_ff_exp),
-                                           RAD_INT("group", RAD_SCALE_GROUP),
-                                           RAD_STR("dtype", "fp8a8")),
-                                RAD_NOWEIGHTS),
-                             {w.eff.q, w.eff.s, b_gram_dne}, {b_gram_dne});
-        if (!b_gram_dne || !op_gram_dne) return RAD_E_INVAL;
+         * Transient: it is copied to the host before the next op is issued. Skip when the
+         * per-expert scratch exceeds 4 GiB a rank (e.g. 7168-wide Flash experts = 24.5 GiB/rank,
+         * 3.8 TB disk), unless RADIANCE_CALIB_EXPERTS=1 explicitly asks for it. */
+        const char* ce_env = std::getenv("RADIANCE_CALIB_EXPERTS");
+        const bool want_dne = ce_env ? std::atoi(ce_env) != 0
+                                     : (c.n_expert * c.n_ff_exp * c.n_ff_exp * 4LL <= (4LL << 30));
+        if (want_dne) {
+            b_gram_dne = decl_b(b, nm.f("blk.%d.gram_dn_experts", l), RAD_F32,
+                                {c.n_expert * c.n_ff_exp, c.n_ff_exp});
+            if (calib_bf16())
+                op_gram_dne = rw(b, RAD_OP(b, "gram_accum",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
+                                               RAD_INT("n", c.n_ff_exp),
+                                               RAD_INT("group", RAD_SCALE_GROUP),
+                                               RAD_STR("dtype", "bf16")),
+                                    RAD_NOWEIGHTS),
+                                 {w.eff.x, b_gram_dne}, {b_gram_dne});
+            else
+                op_gram_dne = rw(b, RAD_OP(b, "gram_accum",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
+                                               RAD_INT("n", c.n_ff_exp),
+                                               RAD_INT("group", RAD_SCALE_GROUP),
+                                               RAD_STR("dtype", "fp8a8")),
+                                    RAD_NOWEIGHTS),
+                                 {w.eff.q, w.eff.s, b_gram_dne}, {b_gram_dne});
+            if (!b_gram_dne || !op_gram_dne) return RAD_E_INVAL;
+        }
     }
 
     /* The gather rounds the routed sum to BF16 before adding the rounded shared product.

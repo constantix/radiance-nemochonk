@@ -295,30 +295,30 @@ __global__ __launch_bounds__(256)
  * roundings and an add (the unit is built -ffp-contract=off). The tiles of a wave are separate
  * accumulators, so no element sees another order. `stage_out` writes the output through LDS in
  * 16-byte rows instead of a lane's 2-byte column stores. */
-template <int BM, int BN, int StageK, int CT, bool Resident>
+template <int BM, int BN, int StageK, int CT, bool Resident, bool AG32 = false>
 struct MxP64 {
     static constexpr int Threads = 256, WR = BM / 16, WC = 8 / WR, TC = BN / (16 * WC),
-                         KB = StageK / 128;
+                         KB = StageK / 128, SStep = AG32 ? 32 : 128;
     static constexpr int KR = 256, AK = Resident ? KR : StageK, PA = AK + 8, PB = StageK + 8,
                          PO = 2 * BN + 16;
     static constexpr int TPA = Threads / BM, ACh = StageK / 16 / TPA, RCh = KR / 16 / TPA;
     static constexpr int TPW = Threads / BN, WCh = StageK / 32 / TPW,
-                         SAK = Resident ? KR / 128 : KB;
+                         SAK = (Resident ? KR / 128 : KB) * (AG32 ? 4 : 1);
     static constexpr int BB = BN * PB > BM * PO ? BN * PB : BM * PO;
     static constexpr int Lds = BM * PA + 16 * KB * BN + 4 * SAK * BM + BB + 4 * BM;
     // The waves a SIMD the LDS admits (128 KiB a WGP, a block's eight waves over four SIMDs):
     // stating it keeps the compiler from trading the stage registers for waves it cannot get.
     static constexpr int Waves = 2 * (131072 / Lds > 8 ? 8 : 131072 / Lds);
 };
-template <int BM, int BN, int StageK, int CT, bool Resident>
+template <int BM, int BN, int StageK, int CT, bool Resident, bool AG32 = false>
 __global__ __launch_bounds__(256)
-    R4D_WAVES((MxP64<BM, BN, StageK, CT, Resident>::Waves)) void moe_mxfp4_p64_kernel(
+    R4D_WAVES((MxP64<BM, BN, StageK, CT, Resident, AG32>::Waves)) void moe_mxfp4_p64_kernel(
         const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
         const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
-    using G = MxP64<BM, BN, StageK, CT, Resident>;
+    using G = MxP64<BM, BN, StageK, CT, Resident, AG32>;
     constexpr int Threads = G::Threads, WC = G::WC, TC = G::TC, KB = G::KB, AK = G::AK, PA = G::PA,
                   PB = G::PB;
-    constexpr int PO = G::PO, TPA = G::TPA, TPW = G::TPW, SAK = G::SAK;
+    constexpr int PO = G::PO, TPA = G::TPA, TPW = G::TPW, SAK = G::SAK, SStep = G::SStep;
     static_assert(BM % 16 == 0 && 8 % G::WR == 0 && TC >= 1 && TC * 16 * WC == BN &&
                       (Resident || CT == 1) && G::ACh >= 1 && G::WCh >= 1 && BN * KB <= Threads &&
                       BM * SAK <= Threads && G::Lds <= 65536,
@@ -384,7 +384,7 @@ __global__ __launch_bounds__(256)
             if (a_src >= 0 && d < kc) __builtin_memcpy(&v, ap + i * TPA * 16, 16);
             *reinterpret_cast<r4d_u32x4*>(aa + arow * PA + d) = v;
         }
-        if (tid < BM * SAK) sa[tid] = sa_src >= 0 && skb * 128 < kc ? asp[skb] : 0;
+        if (tid < BM * SAK) sa[tid] = sa_src >= 0 && skb * SStep < kc ? asp[skb] : 0;
     }
     const int ksn = (kc + StageK - 1) / StageK,
               tiles = Resident ? min(CT, (m.N - colb + BN - 1) / BN) : 1, S = tiles * ksn;
@@ -405,7 +405,8 @@ __global__ __launch_bounds__(256)
                 if (a_src >= 0 && k0 + (a0 + i * TPA) * 16 < kc)
                     __builtin_memcpy(&ra[i], ap + k0 + i * TPA * 16, 16);
             }
-            if (tid < BM * KB) rsa = sa_src >= 0 && k0 + skb * 128 < kc ? asp[k0 / 128 + skb] : 0;
+            if (tid < BM * SAK)
+                rsa = sa_src >= 0 && k0 + skb * SStep < kc ? asp[k0 / SStep + skb] : 0;
         }
 #pragma unroll
         for (int i = 0; i < G::WCh; ++i) {
@@ -421,7 +422,7 @@ __global__ __launch_bounds__(256)
 #pragma unroll
             for (int i = 0; i < G::ACh; ++i)
                 *reinterpret_cast<r4d_u32x4*>(aa + arow * PA + (a0 + i * TPA) * 16) = ra[i];
-            if (tid < BM * KB) sa[tid] = rsa;
+            if (tid < BM * SAK) sa[tid] = rsa;
         }
 #pragma unroll
         for (int i = 0; i < G::WCh; ++i) {
@@ -453,11 +454,15 @@ __global__ __launch_bounds__(256)
             if (k0 + kb * 128 >= kc) break;
             const float* sar = sa + (Resident ? k0 / 128 + kb : kb) * BM + rowbase;
             float activation[8];
+            if constexpr (!AG32) {
 #pragma unroll
-            for (int row = 0; row < 8; ++row) activation[row] = sar[row];
+                for (int row = 0; row < 8; ++row) activation[row] = sar[row];
+            }
             const int ka = (Resident ? k0 : 0) + kb * 128;
 #pragma unroll
             for (int group = 0; group < 4; ++group) {
+                const float* sar_g =
+                    sa + ((Resident ? k0 / 128 + kb : kb) * 4 + group) * BM + rowbase;
                 const auto fa0 = r4d_fp8::frag<AK>(aa, wave_row * 16, ka + group * 32, lane);
                 const auto fa1 = r4d_fp8::frag<AK>(aa, wave_row * 16, ka + group * 32 + 16, lane);
 #pragma unroll
@@ -473,7 +478,8 @@ __global__ __launch_bounds__(256)
 // A dropped row folds zeros (or NaN under a code-255 scale) and is written as 0.
 #pragma unroll
                     for (int row = 0; row < 8; ++row)
-                        total[t][row] += raw[row] * activation[row] * scale;
+                        total[t][row] +=
+                            raw[row] * (AG32 ? sar_g[row] : activation[row]) * scale;
                 }
                 // One group's TC chains at a time: they already give the WMMA pipe independent
                 // work, and a second group in flight would double the raw registers.
@@ -1136,15 +1142,19 @@ int body(const RadArgs* a, RadStream stream) {
     const bool decode = m.T / m.topk <= 2;
     const bool compact = decode && m.experts < 5 * 128;
     const bool chain = decode && r4d_geti_or(a, "chain", 0) != 0;
-    if (ag32_fast && m.T <= 511 && kk[0] % 512 == 0) {
+    const bool small_chain =
+        r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(m.T / m.topk);
+    if (ag32_fast && m.T <= 511 && kk[0] % 256 == 0) {
         const long rows = std::min<long>(m.experts, m.T) + 1;
-#define MX_SMALL32(CH)                                                                             \
-    R4D_EMIT(stream, (moe_mxfp4_small_kernel<512, 1, true, CH>),                                   \
+#define MX_SMALL32(SK, CH)                                                                         \
+    R4D_EMIT(stream, (moe_mxfp4_small_kernel<SK, 1, true, CH>),                                    \
              dim3(((long)m.N + 63) / 64, rows), dim3(128), 0,                                      \
              (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,             \
              w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,              \
              (uint16_t*)y->data, m)
-        return chain ? MX_SMALL32(r4dchain) : MX_SMALL32(R4dUnchained);
+        if (kk[0] % 512 == 0)
+            return small_chain ? MX_SMALL32(512, r4dchain) : MX_SMALL32(512, R4dUnchained);
+        return small_chain ? MX_SMALL32(256, r4dchain) : MX_SMALL32(256, R4dUnchained);
 #undef MX_SMALL32
     }
     /* The expert-major form up to a routed-row bound per projection (token rows: gate_up, sorted
@@ -1171,6 +1181,18 @@ int body(const RadArgs* a, RadStream stream) {
     }
     /* From 512 routed rows (past the expert-major band) the pipelined 32x64 prefill form at GLM's
      * slices or ERNIE's ag32=1 shapes; elsewhere the 16-row group form. */
+    if (ag32_fast && wide && m.N >= 128 && m.K >= 256) {
+        const long jobs64 = (m.T + 63) / 64 + m.experts;
+        if (jobs64 <= 65535) {
+            m.stage_out = 1;
+            m.out16 = (reinterpret_cast<uintptr_t>(y->data) & 15) == 0 && m.yr % 8 == 0;
+            return R4D_EMIT(stream, (moe_mxfp4_p64_kernel<64, 128, 128, 1, false, true>),
+                            dim3(((long)m.N + 127) / 128, jobs64), dim3(256), 0,
+                            (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
+                            s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
+                            (const int*)off->data, (uint16_t*)y->data, m);
+        }
+    }
     const bool pipe = (glm_prefill || ag32_fast) && m.T >= 512;
     const int jobs = pipe ? (m.T + 31) / 32 + m.experts : (m.T + 15) / 16;
     if (pipe && jobs <= 65535) {

@@ -713,4 +713,26 @@ extern "C" int r4d_shape_wres_write_read_rmsnorm(const RadParam* p, int n_p, int
                              opd(D, M, n) };
     R4D_PICK(l);
 }
+extern "C" int r4d_shape_wres_write_read_rmsnorm_had_quant_i8g(const RadParam* p, int n_p,
+                                                               int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams", 3);
+    const int64_t g = pi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || s <= 0 || (g != 128 && g != 256) || n % g != 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const uint32_t F = (uint32_t)RAD_F32, Q = (uint32_t)RAD_I8;
+    const RadOpdDesc l[] = { opd(D, M, n), opd(D, M, n), opd(F, s), opd(F, s), opd(D, M, s * n),
+                             opd(F, s), opd(F, n), opd(D, M, n), opd(Q, M, n), opd(F, M, n / g),
+                             opd(F, s), opd(F, n), opd(D, M, n), opd(Q, M, n), opd(F, M, n / g) };
+    R4D_PICK(l);
+}
+extern "C" int r4d_shape_relu2_clamped_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                     RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), g = pi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || (g != 128 && g != 256) || n % g != 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, n), opd((uint32_t)RAD_I8, M, n),
+                             opd((uint32_t)RAD_F32, M, n / g), opd(D, M, n), opd_none() };
+    R4D_PICK(l);
+}
 #undef R4D_PICK
