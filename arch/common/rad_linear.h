@@ -843,8 +843,24 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
             (!bf16 && (!a.cq() || !a.cs())) || (rot && a.q8_fed))
             return RAD_E_INVAL;
         const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
-        want_x = true;
         relu2_unary = clipped;
+        if (clipped && !bf16 && a.q8_fed && a.q8_rot && (a.cg() == 128 || a.cg() == 256) &&
+            n % a.cg() == 0 && rad_op_declared(b, "relu2_clamped_had_quant_i8g")) {
+            const RadParam pf[6] = { RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                     RAD_F64("limit", limit), RAD_INT("group", a.cg()),
+                                     RAD_STR("dtype", g.dtype), RAD_INT("round", 1) };
+            op = rad_decl_op_optional(b, "relu2_clamped_had_quant_i8g", pf, relu2_round ? 6 : 5,
+                                      RAD_NOWEIGHTS);
+            if (op) {
+                const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
+                rad_op_reads(b, op, &gate_up, 1);
+                rad_op_writes(b, op, wr, want_x ? 3 : 2);
+                clamped_fused = true;
+                op_q = 0;
+                return RAD_OK;
+            }
+        }
+        want_x = true;
         const RadParam pc[5] = { RAD_RANGE("M", 1, rows), RAD_INT("n", n),
                                  RAD_F64("limit", limit), RAD_STR("dtype", g.dtype),
                                  RAD_INT("round", 1) };
@@ -999,6 +1015,14 @@ inline void GateQuant::step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0,
                                int64_t rows) const {
     if (rows <= 0) rows = T - r0;
     if (ungated) {
+        if (clamped_fused) {
+            RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n),
+                        brow_slice(a.cq(), r0, rows, n),
+                        brow_slice(a.cs(), r0, rows, n / a.cg()),
+                        want_x ? brow_slice(a.x, r0, rows, n) : RAD_NONE,
+                        live ? brow_slice(live, live_at, 1, 1) : RAD_NONE);
+            return;
+        }
         if (relu2_unary && live)
             RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n), brow_slice(a.x, r0, rows, n),
                         brow_slice(live, live_at, 1, 1));
@@ -1541,8 +1565,10 @@ inline int LinearQ::probe(RadBuilder* b, Names& nm, const Geom& g, const char* b
                             std::initializer_list<const char*> src) {
     if (src.size() == 0) return RAD_E_INVAL;
     const char* wn = nm.f("%s.weight", base);
-    RAD_ARCH_TRY(map_linear(b, wn, src));
-    mapped = true;
+    if (!mapped) {
+        RAD_ARCH_TRY(map_linear(b, wn, src));
+        mapped = true;
+    }
     RadEncoding enc{};
     const bool known = weight_enc(b, wn, &enc);
     const bool plain = known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&

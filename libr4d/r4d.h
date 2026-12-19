@@ -842,7 +842,15 @@ int  r4d_ar_rmsnorm_bf16(long peer_scratch, long my_scratch, long peer_flags, lo
 int  r4d_ar_wres_write_read_rmsnorm(const struct RadArgs* a, long peer_scratch, long my_scratch,
                                     long peer_flags, long my_flags, long seq_ctrs,
                                     long slot_stride16, long max_numel, int max_blocks,
-                                    int nblocks, int drain, long stage, long stream);
+                                    int nblocks, int drain, long stage, long stream,
+                                    int hq8 = 0);
+int  r4d_ar_wres_write_read_rmsnorm_4rank(const struct RadArgs* a,
+                                          long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                          long peer_flags0, long peer_flags1, long peer_flags2,
+                                          long my_scratch, long my_flags, long seq_ctrs,
+                                          long slot_stride16, long max_numel, int max_blocks,
+                                          int rank, int nblocks, int drain, int acq, int pub,
+                                          long gate, long gate_ctr, long stream, int hq8 = 0);
 
 // The same IPC with the sandwich-norm junction after it (r4d_rmsnorm_quant_i8.hip): post-norm of
 // the reduced `x` (`wp`), the residual add, the [1] scalar (`sc`), the norm (`w`) and the w4a8

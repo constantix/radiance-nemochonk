@@ -1,0 +1,50 @@
+# 2 x 32 GiB Radeon AI PRO R9700 (64 GiB VRAM); 128 GiB host RAM.
+# NemoChonk-Nano-95B-A7B-Preview (54.93 GiB TP4-safe IQ8R trunk/MTP + int8 head + native MXFP4 experts).
+# Uses expert_tiered with explicit 40 GiB host pool and Pixtral vision tower in host RAM.
+# Edit `model:` and `draft-vocab:` paths before starting.
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,spechub,libavx,libgeneric,libref
+memory:
+  gpu-memory-mib: 29696
+  host-mib: 98304
+models:
+  nemochonk-nano:
+    aliases: [mistral-5-nano, nemochonk-nano-95b]
+    model: /models/nemochonk-nano-iq8r-head-tp4.rad
+    preload: true
+    tp: 2
+    tp-wire: exact
+    placement: expert_tiered
+    host-pool-mib: 40960
+    vision-tower-placement: ram
+    kv-cache-dtype: fp8
+    max-model-len: 262144
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 8192
+    prefix-cache-mib: 8192
+    prefix-cache-ttl: 0
+    prefix-resume: nearest
+    num-speculative-tokens: 4
+    draft-coupling: "on"
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-load: "on"
+    draft-depth-load-from: 2
+    weight-prefetch: "off"
+    reasoning-effort: high
+    reasoning-effort-map:
+      medium: high
+      auto: high
+      xhigh: max
+    plugin-options:
+      mistrallarge5:
+        draft-vocab: /models/nemochonk-draft-vocab.txt
+        draft-vocab-rows: 49152
+        shortcut-overlap: "off"
+        weight-prefetch: "off"
+    temp: 1.0
+    top-p: 1.0
+    min-p: 0.005

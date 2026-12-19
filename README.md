@@ -1,6 +1,6 @@
 # radiance
 
-> **This fork** adds NemoChonk-Nano-95B-A7B-Preview (`mistrallarge5`): see [`docs/NEMOCHONK.md`](docs/NEMOCHONK.md) for serving and TP1/TP2/TP4 benchmarks.
+> **This fork** adds full `mistrallarge5` TP1/TP2/TP4 serving, width-split MoE, `IQ3R-S` experts, and RDNA4 superopts for **NemoChonk-Nano-95B-A7B-Preview** (`319.2 tok/s`) and **NemoChonk-Flash-422B-A24B-Preview** (`138.4 tok/s`): see [`docs/NEMOCHONK.md`](docs/NEMOCHONK.md), ready-to-run presets under [`configs/`](configs/), and `.rad` containers at [Pearcenator/NemoChonk-Nano-95B-IQ8R-Head-TP4-RAD](https://huggingface.co/Pearcenator/NemoChonk-Nano-95B-IQ8R-Head-TP4-RAD) and [Pearcenator/NemoChonk-Flash-422B-IQ3R-S-RAD](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-IQ3R-S-RAD).
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
 

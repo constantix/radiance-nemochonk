@@ -82,9 +82,11 @@ struct Ml5Mtp {
     Wire    w{};
     int     layer = 72;
     int64_t E = 3072;
-    rad_buf hidden = 0, embedding = 0, concat = 0, x0 = 0, r1 = 0, tmp = 0, out = 0;
-    rad_weight en = 0, hn = 0, eh = 0, an = 0, fn = 0, sn = 0, norm = 0;
-    rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh = 0;
+    rad_buf hidden = 0, embedding = 0, eh_part = 0, x0 = 0, r1 = 0, tmp = 0, out = 0;
+    ActQ    concat{};
+    LinearQ eh_lin{};
+    rad_weight en = 0, hn = 0, an = 0, fn = 0, sn = 0, norm = 0;
+    rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh_ag = 0;
     rad_op op_resid = 0, op_sel_x = 0, op_back_x = 0, op_sel_r = 0, op_back_r = 0;
     rad_op op_final = 0, op_norm = 0, op_copy = 0, op_head = 0;
     NormQuantPair attn_nq{}, ffn_nq{}, route_nq{};
@@ -129,12 +131,12 @@ struct Ml5Mtp {
         const int64_t T = g.max_tok;
         hidden = decl_b(b, nm.f("hidden"), RAD_BF16, { T, E }, RAD_BUF_PERSIST);
         embedding = decl_b(b, nm.f("embedding"), RAD_BF16, { T, E });
-        concat = decl_b(b, nm.f("concat"), RAD_BF16, { T, 2 * E });
+        concat.x = decl_b(b, nm.f("concat"), RAD_BF16, { T, 2 * E });
         x0 = decl_b(b, nm.f("x0"), RAD_BF16, { T, E });
         r1 = decl_b(b, nm.f("r1"), RAD_BF16, { T, E });
         tmp = decl_b(b, nm.f("rows"), RAD_BF16, { T, E });
         out = decl_b(b, nm.f("final"), RAD_BF16, { T, E });
-        if (!hidden || !embedding || !concat || !x0 || !r1 || !tmp || !out) return RAD_E_INVAL;
+        if (!hidden || !embedding || !concat.x || !x0 || !r1 || !tmp || !out) return RAD_E_INVAL;
         const auto grp = grp_layer(layer);
         auto gain = [&](const char* n, const char* src) {
             const char* name = nm.f("%s", n);
@@ -155,9 +157,19 @@ struct Ml5Mtp {
             if (!sn) return RAD_E_INVAL;
         }
         RAD_ARCH_TRY(map_eh(b));
-        eh = decl_w(b, nm.f("eh_proj.weight"), RAD_BF16, { E, 2 * E }, RAD_ACCESS_PER_TOKEN,
-                    RAD_SHARD_NONE, grp);
-        if (!en || !hn || !norm || !an || !fn || !eh) return RAD_E_INVAL;
+        eh_lin.mapped = true;
+        RAD_ARCH_TRY(eh_lin.probe(b, nm, g, "eh_proj", { nm.ckpt("mtp_linear.weight") }));
+        const bool shard_eh = g.world > 1 && E % g.world == 0 && (E / g.world) % 16 == 0 &&
+                              rad_op_declared(b, "all_gather") != 0;
+        eh_part = 0;
+        if (shard_eh) {
+            eh_part = decl_b(b, nm.f("eh_part"), RAD_BF16, { T, E / g.world });
+            if (!eh_part) return RAD_E_INVAL;
+        }
+        if (eh_lin.probed_i8)
+            RAD_ARCH_TRY(concat.declare_qs(b, nm, g, "concat", 2 * E, 0, true, false,
+                                           eh_lin.probed_g8));
+        if (!en || !hn || !norm || !an || !fn) return RAD_E_INVAL;
 
         op_prev = rw(b, RAD_OP(b, "gather_rows",
                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
@@ -182,14 +194,26 @@ struct Ml5Mtp {
                              { embedding }, { embedding });
             if (!op_embed_ar) return RAD_E_INVAL;
         }
-        op_en = rmsnorm(b, en, embedding, concat);
-        op_hn = rmsnorm(b, hn, hidden, concat);
-        op_eh = rw(b, RAD_OP(b, "gemm_nt",
-                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("N", E), RAD_INT("K", 2 * E),
-                                        RAD_STR("dtype", "bf16")),
-                             RAD_WEIGHTS(eh)),
-                   { concat }, { x0 });
-        if (!op_prev || !op_embed || !op_en || !op_hn || !op_eh) return RAD_E_INVAL;
+        op_en = rmsnorm(b, en, embedding, concat.x);
+        op_hn = rmsnorm(b, hn, hidden, concat.x);
+        op_eh_ag = 0;
+        if (shard_eh) {
+            const int64_t eh_n = E / g.world;
+            RAD_ARCH_TRY(eh_lin.declare(b, nm, g, "eh_proj", eh_n, 2 * E, RAD_SHARD_ROW, grp,
+                                        { nm.ckpt("mtp_linear.weight") }, concat, eh_part));
+            op_eh_ag = rw(b,
+                          RAD_OP(b, "all_gather",
+                                 RAD_PARAMS(RAD_INT("world_size", g.world),
+                                            RAD_RANGE("numel", eh_n, T * eh_n),
+                                            RAD_STR("dtype", "bf16"), RAD_INT("row", eh_n)),
+                                 RAD_NOWEIGHTS),
+                          { eh_part }, { x0 });
+            if (!op_eh_ag) return RAD_E_INVAL;
+        } else {
+            RAD_ARCH_TRY(eh_lin.declare(b, nm, g, "eh_proj", E, 2 * E, RAD_SHARD_NONE, grp,
+                                        { nm.ckpt("mtp_linear.weight") }, concat, x0));
+        }
+        if (!op_prev || !op_embed || !op_en || !op_hn) return RAD_E_INVAL;
         return attn_nq.declare(b, g, an, x0, w.act, E);
     }
 
@@ -353,9 +377,14 @@ struct Ml5Mtp {
                     brows(embedding, T));
         images.step(c, batch, T, E);
         if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * E, brows(embedding, T), RAD_NONE);
-        RAD_ISSUE_N(c, op_en, T, brows(embedding, T), RAD_W(en), bcol(concat, 0, E, T));
-        RAD_ISSUE_N(c, op_hn, T, brows(hidden, T), RAD_W(hn), bcol(concat, E, E, T));
-        RAD_ISSUE_N(c, op_eh, T, brows(concat, T), RAD_W(eh), brows(x0, T));
+        RAD_ISSUE_N(c, op_en, T, brows(embedding, T), RAD_W(en), bcol(concat.x, 0, E, T));
+        RAD_ISSUE_N(c, op_hn, T, brows(hidden, T), RAD_W(hn), bcol(concat.x, E, E, T));
+        if (op_eh_ag) {
+            eh_lin.step(c, concat, eh_part, T);
+            RAD_ISSUE_N(c, op_eh_ag, T * (E / g.world), brows(eh_part, T), brows(x0, T));
+        } else {
+            eh_lin.step(c, concat, x0, T);
+        }
         attn_nq.step(c, T, an, x0, w.act);
     }
     void step_join(RadCtx* c, const RadBatch* batch) const {

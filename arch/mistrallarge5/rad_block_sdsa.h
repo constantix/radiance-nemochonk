@@ -137,6 +137,8 @@ struct Sdsa {
     rad_op op_kv_store = 0, op_qnorm = 0, op_iqq = 0, op_knorm = 0, op_ikq = 0, op_idx_store = 0;
     rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
     rad_op op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0;
+    rad_op op_pf_wo = 0, op_pf_wo_v = 0;
+    int64_t pf_wo_v_rows = 2;
 
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
@@ -425,7 +427,7 @@ struct Sdsa {
         return RAD_OK;
     }
 
-    void step(RadCtx* ctx, const RadBatch* batch) const {
+    void step(RadCtx* ctx, const RadBatch* batch, bool allow_pf = true) const {
         if (!ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok, S = batch->n_seq;
         const RadKVGroupBatch* cb = kv_batch(batch, caches.core);
@@ -448,30 +450,58 @@ struct Sdsa {
 
         /* 1-2. q | k | v, and K, V into the core cache before anything reads it. */
         qkv.step(ctx, w.in, w.qkv, T);
+        if (allow_pf && (batch->phase == RAD_PHASE_DECODE || batch->draft_pass != 0))
+            prefetch_beside(ctx, op_pf_wo_v && T >= pf_wo_v_rows ? op_pf_wo_v : op_pf_wo, wo.w, T);
         RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
                     bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
                     praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
 
-        /* 3. Indexer query. */
-        RAD_ISSUE_N(ctx, op_qnorm, T, brows(w.in.x, T), RAD_W(w_qn_w), RAD_W(w_qn_b),
-                    brows(w.qin.x, T));
-        qin_quant.step(ctx, T);
-        idx_wq_b.step(ctx, w.qin, w.iq, T);
-        RAD_ISSUE_N(ctx, op_iqq, T * idx_heads, brows(w.iq, T), brows(w.iqq, T * idx_heads),
-                    brows(w.iqs, T * idx_heads));
+        /* 3-5. When every sequence's causal length in this step is at most kTopk (2048), the
+         * top-2048 selection takes every causal key 0..pos regardless of indexer scores (§4.4).
+         * Still write the indexer key into caches.index so future >2048 steps see the full
+         * history, while skipping the indexer query norm/quant/GEMM, head-weight cast, and
+         * score launch completely. */
+        bool takes_all = false;
+        if (!g.w_bf16 && T <= score_rows) {
+            if (cb->seqused_h) {
+                int64_t max_u = 0;
+                for (int64_t s = 0; s < S; ++s)
+                    max_u = std::max<int64_t>(max_u, cb->seqused_h[s]);
+                takes_all = max_u > 0 && max_u <= kTopk;
+            } else if (batch->max_q_len > 0 && batch->max_ctx_len >= 0) {
+                takes_all = (int64_t)batch->max_ctx_len + batch->max_q_len <= kTopk;
+            }
+        }
 
-        /* 4. Indexer key into its cache, and the head weights. */
+        if (!takes_all) {
+            /* 3. Indexer query. */
+            RAD_ISSUE_N(ctx, op_qnorm, T, brows(w.in.x, T), RAD_W(w_qn_w), RAD_W(w_qn_b),
+                        brows(w.qin.x, T));
+            qin_quant.step(ctx, T);
+            idx_wq_b.step(ctx, w.qin, w.iq, T);
+            RAD_ISSUE_N(ctx, op_iqq, T * idx_heads, brows(w.iq, T), brows(w.iqq, T * idx_heads),
+                        brows(w.iqs, T * idx_heads));
+        }
+
+        /* 4. Indexer key into its cache, and (when scoring) the head weights. */
         idx_wkw.step(ctx, w.in, w.kw, T);
         RAD_ISSUE_N(ctx, op_knorm, T, bcol(w.kw, 0, kIdxDim, T), RAD_W(w_kn_w), RAD_W(w_kn_b),
                     brows(w.ik, T));
         RAD_ISSUE_N(ctx, op_ikq, T, brows(w.ik, T), brows(w.ikq, T), brows(w.iks, T));
         RAD_ISSUE_N(ctx, op_idx_store, T, brows(w.ikq, T), brows(w.iks, T),
                     praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer));
-        RAD_ISSUE_N(ctx, op_gate, T, bcol(w.kw, kIdxDim, idx_heads, T), brows(w.gate, T));
+        if (!takes_all)
+            RAD_ISSUE_N(ctx, op_gate, T, bcol(w.kw, kIdxDim, idx_heads, T), brows(w.gate, T));
 
         /* 5. Score and select, in plane-sized slices of rows when the step is taller. */
         const int64_t live_cols = std::min<int64_t>(score_cols, ib->block_table_pitch * kKvBlock);
-        if (T <= score_rows) {
+        if (takes_all) {
+            RAD_ISSUE_N(ctx, op_select, T, RAD_NONE,
+                        praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
+                        praw(batch->positions, RAD_I32, T),
+                        praw(batch->cu_seqlens, RAD_I32, S + 1), brows(w.slots, T),
+                        brows(w.length, T));
+        } else if (T <= score_rows) {
             RAD_ISSUE_N(ctx, op_score, T, brows(w.iqq, T * idx_heads), brows(w.iqs, T * idx_heads),
                         brows(w.gate, T), kv_cache(caches.index, layer),
                         praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),

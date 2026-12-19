@@ -1080,8 +1080,8 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
              (uint32_t)parts << 8 | (uint32_t)(skip_mod6 + 1) << 16;
 
     /* Compact 16-row run map inside the decode band: precomputing the live run list once cuts
-     * per-block find_run overhead on batched decode and 512-expert top_k>=16 verify steps. */
-    const long long dec_map_min = (n_expert >= 512 && top_k >= 16) ? 64 : 240;
+     * per-block find_run overhead on batched decode and 512-expert top_k>=8 verify steps. */
+    const long long dec_map_min = (n_expert >= 512 && top_k >= 8) ? 64 : 240;
     if (band) {
         g.dot_wide = r4d_geti_or(a, "dot_wide", 0) != 0;
         const long long dcap = r4d_moe_blockmap_cap(T, n_expert, kRows);
@@ -1165,7 +1165,7 @@ int64_t moe_iqr_scratch(const RadArgs* a) {
     if (n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || M <= 0) return 0;
     const long long T = M * top_k;
     if (r4d_moe_in_decode_band(T, n_expert)) {
-        const long long dec_map_min = (n_expert >= 512 && top_k >= 16) ? 64 : 240;
+        const long long dec_map_min = (n_expert >= 512 && top_k >= 8) ? 64 : 240;
         if (T >= dec_map_min) return r4d_moe_blockmap_bytes(r4d_moe_blockmap_cap(T, n_expert, kRows));
         return 0;
     }

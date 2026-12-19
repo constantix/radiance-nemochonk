@@ -1,0 +1,59 @@
+# 4 x 32 GiB Radeon AI PRO R9700 (128 GiB VRAM); 128 GiB installed host RAM.
+# Preset for NemoChonk-Flash-422B-A24B-Preview (176.27 GiB single-cohort layer-banded IQ3R-S:
+# ~96 GiB experts + ~15 GiB trunk in VRAM, ~65 GiB cold experts + Pixtral in pinned RAM).
+# Edit `model:` and `draft-vocab:` paths before starting.
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,spechub,libavx,libgeneric,libref
+memory:
+  gpu-memory-mib: 31232
+  host-mib: 106496
+models:
+  nemochonk-flash:
+    aliases: [mistral-5-flash, nemochonk-flash-422b]
+    model: /models/nemochonk-flash-422b-iq3r-s.rad
+    preload: true
+    tp: 4
+    tp-wire: exact
+    placement: expert_tiered
+    host-pool-mib: 77824
+    weights-disk-tier: false
+    embedding-placement: ram
+    vision-tower-placement: ram
+    kv-cache-dtype: fp8
+    max-model-len: 131072
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    busy-prefill-chunk: 2048
+    prefill-span: 4
+    prefill-span-first: "on"
+    prefill-span-min: 0
+    prefill-tail-snapshot: "on"
+    checkpoint-interval: 8192
+    prefix-cache-mib: 4096
+    prefix-cache-ttl: 0
+    prefix-resume: nearest
+    num-speculative-tokens: 3
+    draft-coupling: "on"
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-load: "on"
+    draft-depth-load-from: 2
+    draft-depth-load-min: 1
+    weight-prefetch: "off"
+    reasoning-effort: high
+    reasoning-effort-map:
+      medium: high
+      auto: high
+      xhigh: max
+    plugin-options:
+      mistrallarge5:
+        draft-vocab: /models/nemochonk-draft-vocab.txt
+        draft-vocab-rows: 49152
+        expert-split: width
+        shortcut-overlap: "off"
+        weight-prefetch: "off"
+    temp: 1.0
+    top-p: 1.0
+    min-p: 0.005

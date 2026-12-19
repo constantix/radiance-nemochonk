@@ -1,0 +1,58 @@
+# 4 x 32 GiB Radeon AI PRO R9700 (128 GiB VRAM); 256 GiB installed host RAM.
+# 8-lane 1M-context (1,048,576 tokens) TP4 preset for NemoChonk-Flash-422B-A24B-Preview
+# (176.27 GiB single-cohort layer-banded IQ3R-S). Uses `--kv-streaming on` on the 37 sparse
+# SDSA layers (top-2048 token selection) so 8 concurrent long-context lanes mirror KV in host
+# RAM without evicting the ~101 GiB VRAM expert slab.
+# Edit `model:` and `draft-vocab:` paths before starting.
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,spechub,libavx,libgeneric,libref
+memory:
+  host-mib: 237568
+  gpu-headroom-mib: 128
+models:
+  nemochonk-flash-1m:
+    aliases: [mistral-5-flash-1m, nemochonk-flash-422b-1m, nemochonk-flash-422b-1m-tp4]
+    model: /models/nemochonk-flash-422b-iq3r-s.rad
+    preload: true
+    tp: 4
+    tp-wire: exact
+    placement: expert_tiered
+    weights-disk-tier: false
+    host-pool-mib: 81920
+    embedding-placement: ram
+    vision-tower-placement: ram
+    kv-cache-dtype: fp8
+    kv-streaming: "on"
+    kv-host-tokens: 2097152
+    max-model-len: 1048576
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    prefill-span: 4
+    prefill-span-first: "on"
+    prefill-span-min: 0
+    prefill-tail-snapshot: "on"
+    checkpoint-interval: 16384
+    num-speculative-tokens: 3
+    draft-coupling: "on"
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-load: "on"
+    draft-depth-load-from: 2
+    weight-prefetch: "off"
+    reasoning-effort: high
+    reasoning-effort-map:
+      medium: high
+      auto: high
+      xhigh: max
+    plugin-options:
+      mistrallarge5:
+        draft-vocab: /models/nemochonk-draft-vocab.txt
+        draft-vocab-rows: 49152
+        expert-split: width
+        shortcut-overlap: "off"
+        weight-prefetch: "off"
+    temp: 1.0
+    top-p: 1.0
+    min-p: 0.005

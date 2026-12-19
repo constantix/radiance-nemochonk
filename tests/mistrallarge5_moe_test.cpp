@@ -547,4 +547,40 @@ TEST(mistrallarge5_ffn_issues_every_op_with_the_operand_count_its_schema_declare
     CHECK(uncovered.empty());
 }
 
+TEST(flash_7168_trellis_width_split_balances_512_row_blocks_across_four_ranks) {
+    NemoChonkFfnShape s{};
+    s.embd = 5632;
+    s.dense_ff = 23040;
+    s.expert_ff = 7168;
+    s.latent = 1536;
+    s.shared_ff = 7168;
+    s.router_bias_logit = true;
+    REQUIRE_EQ(s.check(), RAD_OK);
+    CHECK(NemoChonkMoe::can_split_width(7168, 4, 512));
+
+    int64_t cov_even = 0, cov_odd = 0;
+    for (int r = 0; r < 4; ++r) {
+        Geom g = nc_geom(4, r, 256, false);
+        g.n_embd = 5632;
+        NemoChonkMoe::Config c{};
+        c.n_expert = 512;
+        c.expert_base = 0;
+        c.width_split = true;
+        c.expert_a8 = true;
+        MoeQ::Config mc{};
+        REQUIRE_EQ(NemoChonkMoe::configure_width_split(g, s, 512, &c, &mc), RAD_OK);
+        CHECK_EQ(mc.n_ff_exp, 2048);
+        const int64_t w0 = c.ff_hi[0] - c.ff_lo[0], w1 = c.ff_hi[1] - c.ff_lo[1];
+        CHECK_EQ(w0 + w1, 3584);
+        CHECK_EQ(c.ff_lo[0] % 512, 0);
+        CHECK_EQ(c.ff_hi[0] % 512, 0);
+        CHECK_EQ(c.ff_lo[1] % 512, 0);
+        CHECK_EQ(c.ff_hi[1] % 512, 0);
+        cov_even += w0;
+        cov_odd += w1;
+    }
+    CHECK_EQ(cov_even, 7168);
+    CHECK_EQ(cov_odd, 7168);
+}
+
 RAD_TEST_MAIN()

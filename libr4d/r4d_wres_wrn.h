@@ -10,6 +10,7 @@
 
 #include "r4d_args.h"
 #include "r4d_common.h"
+#include "r4d_q8.h"
 
 #include <cstdint>
 
@@ -48,11 +49,13 @@ __device__ __forceinline__ float sigm_exact(float x) {
 struct WrnArgs {
     const uint16_t* u; const uint16_t* u2; const void* wl; const void* rl;
     uint16_t* s; const void* r[2]; const float* g[2]; uint16_t* y[2];
-    long n, uld, u2ld, sld, yld[2], gst[2];
+    uint8_t* q[2]; float* qs[2];
+    long n, uld, u2ld, sld, yld[2], qld[2], qsld[2], gst[2];
     int ns, write, wbf16, rbf16, pbf16[2];
     long wst, rst, pst[2];
     float mf, eps;
 };
+static_assert(sizeof(WrnArgs) == 280, "WrnArgs must remain padding-free for recorded-pass comparison");
 
 __device__ __forceinline__ void unpack8(uint4 q, float* v) {
     const uint32_t w[4] = { q.x, q.y, q.z, q.w };
@@ -64,13 +67,46 @@ __device__ __forceinline__ uint4 pack8(const uint16_t* o) {
                       (uint32_t)o[4] | ((uint32_t)o[5] << 16), (uint32_t)o[6] | ((uint32_t)o[7] << 16));
 }
 
+template <int SUB>
+__device__ __forceinline__ void wrn_had_quant_lds(const uint16_t* rowbuf, uint8_t* __restrict__ qr,
+                                                  float* __restrict__ sr, uint32_t n) {
+    const uint32_t lane = threadIdx.x & 31u, wave = threadIdx.x >> 5;
+    const uint32_t nw = blockDim.x >> 5, nkb = n / (128u * (uint32_t)SUB);
+    for (uint32_t kb = wave; kb < nkb; kb += nw) {
+        float v[SUB][4];
+        uint32_t c0[SUB];
+        float m = 0.0f;
+#pragma unroll
+        for (int b = 0; b < SUB; ++b) {
+            c0[b] = ((uint32_t)(kb * (uint32_t)SUB + (uint32_t)b)) * 128u + lane * 4u;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) v[b][e] = bf(rowbuf[c0[b] + (uint32_t)e]);
+            r4d_fwht_wave<128>(v[b], (int)lane);
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(v[b][0]), fabsf(v[b][1])),
+                               fmaxf(fabsf(v[b][2]), fabsf(v[b][3]))));
+        }
+        m = r4d_wave_max(m);
+        const float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+        if (lane == 0) sr[kb] = sc;
+        const float inv = 1.0f / sc;
+#pragma unroll
+        for (int b = 0; b < SUB; ++b)
+            *(uint32_t*)(qr + c0[b]) = q8_pack4<true>(v[b][0], v[b][1], v[b][2], v[b][3], inv);
+    }
+}
+
 /* The row `row` of the junction, by the calling workgroup (blockDim.x threads, the B of
  * wrn_geometry). Its LDS is static here; a caller that runs several rows a workgroup puts a barrier
- * between them. */
-template <int V, int PORTS, int C>
+ * between them. SUB > 0 also writes rotated int8 codes + scales at group = 128 * SUB. */
+template <int V, int PORTS, int C, int SUB = 0>
 __device__ __forceinline__ void wrn_row(const WrnArgs& A, long row) {
     __shared__ float cf[4][kWrnMaxStreams];   /* beta, gamma, a (port 0), a (port 1) */
-    __shared__ float red[PORTS][kWrnMaxThreads];
+    union WrnLds {
+        float    red[PORTS][kWrnMaxThreads];
+        uint16_t rowbuf[SUB > 0 ? kWrnMaxN : 1];
+    };
+    __shared__ WrnLds u_lds;
+    auto& red = u_lds.red;
     const int j = threadIdx.x, B = blockDim.x;
     if (j < 4 * kWrnMaxStreams) {
         const int which = j / kWrnMaxStreams, k = j % kWrnMaxStreams;
@@ -228,6 +264,8 @@ __device__ __forceinline__ void wrn_row(const WrnArgs& A, long row) {
         }
         ssum[p] = v;
     }
+    /* WrnLds aliases rowbuf over red[][]; wait for every wave's red read before port 0 stages rowbuf. */
+    if constexpr (SUB > 0) __syncthreads();
 #pragma unroll
     for (int p = 0; p < PORTS; ++p) {
         const float sc = 1.0f / sqrtf(ssum[p] / (float)n + A.eps);
@@ -249,6 +287,21 @@ __device__ __forceinline__ void wrn_row(const WrnArgs& A, long row) {
                 for (int e = 0; e < 8; ++e)
                     if (e < cnt[t]) yr[e] = o[e];
             }
+            if constexpr (SUB > 0) {
+                if constexpr (V == 8) {
+                    *(uint4*)(u_lds.rowbuf + c0) = pack8(o);
+                } else {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e)
+                        if (e < cnt[t]) u_lds.rowbuf[c0 + e] = o[e];
+                }
+            }
+        }
+        if constexpr (SUB > 0) {
+            __syncthreads();
+            wrn_had_quant_lds<SUB>(u_lds.rowbuf, A.q[p] + row * A.qld[p],
+                                   A.qs[p] + row * A.qsld[p], (uint32_t)n);
+            if (p + 1 < PORTS) __syncthreads();
         }
     }
 }
@@ -262,6 +315,7 @@ struct WrnLaunch {
     long long rows = 0;
     bool v8 = false;
     int ports = 1;
+    int qsub = 0;
 };
 
 inline int wrn_coef_operand(const RadTensor* t, int ns, int* is_bf16, long* st) {
@@ -363,6 +417,57 @@ inline int wrn_parse(const RadArgs* a, WrnLaunch* L) {
     L->rows = rows;
     L->v8 = v8;
     L->ports = ports;
+    return RAD_OK;
+}
+
+/* Parse the 15-operand rotated-int8 junction (wres_write_read_rmsnorm_had_quant_i8g and its
+ * all-reduce prefix): 0 u?, 1 u2?, 2 w?, 3 ret?, 4 s, 5 r, 6 g, 7 y, 8 q, 9 scale,
+ * 10 r2?, 11 g2?, 12 y2?, 13 q2?, 14 scale2?. Requires group in {128, 256} and n % group == 0. */
+inline int wrn_parse_hq8(const RadArgs* a, WrnLaunch* L) {
+    if (!a || a->n_t < 10) return R4D_NO(RAD_E_INVAL);
+    const long long grp = r4d_geti_or(a, "group", 0);
+    if (grp != 128 && grp != 256) return R4D_NO(RAD_E_SHAPE);
+    const RadTensor* rp2 = a->n_t > 10 ? r4d_opt(a, 10) : nullptr;
+    const RadTensor* gp2 = a->n_t > 11 ? r4d_opt(a, 11) : nullptr;
+    const RadTensor* yp2 = a->n_t > 12 ? r4d_opt(a, 12) : nullptr;
+    const RadTensor* qp[2]  = { r4d_opt(a, 8), a->n_t > 13 ? r4d_opt(a, 13) : nullptr };
+    const RadTensor* qsp[2] = { r4d_opt(a, 9), a->n_t > 14 ? r4d_opt(a, 14) : nullptr };
+    if (rp2 && !rp2->data) rp2 = nullptr;
+    if (gp2 && !gp2->data) gp2 = nullptr;
+    if (yp2 && !yp2->data) yp2 = nullptr;
+    if (qp[1] && !qp[1]->data) qp[1] = nullptr;
+    if (qsp[1] && !qsp[1]->data) qsp[1] = nullptr;
+
+    /* Reuse wrn_parse on the 11 base operands. */
+    RadTensor base_t[11]{};
+    for (int i = 0; i < 8; ++i) if (const RadTensor* t = r4d_opt(a, i)) base_t[i] = *t;
+    if (rp2) base_t[8] = *rp2;
+    if (gp2) base_t[9] = *gp2;
+    if (yp2) base_t[10] = *yp2;
+    RadArgs base_a = *a;
+    base_a.t = base_t;
+    base_a.n_t = 11;
+    const int rc = wrn_parse(&base_a, L);
+    if (rc != RAD_OK) return rc;
+    if (L->A.n % grp != 0) return R4D_NO(RAD_E_SHAPE);
+    if ((rp2 != nullptr) != (qp[1] != nullptr) || (rp2 != nullptr) != (qsp[1] != nullptr))
+        return R4D_NO(RAD_E_INVAL);
+    const long long nsc = L->A.n / grp;
+    for (int p = 0; p < L->ports; ++p) {
+        if (!qp[p] || !qp[p]->data || !qsp[p] || !qsp[p]->data) return R4D_NO(RAD_E_INVAL);
+        if (qp[p]->dtype != RAD_I8 || qsp[p]->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+        long long qr = 0, sr = 0;
+        const long long qld = r4d_rows_pitch(qp[p], L->A.n, &qr);
+        const long long sld = r4d_rows_pitch(qsp[p], nsc, &sr);
+        if (qld < 0 || sld < 0 || qld % 4 != 0 || (((uintptr_t)qp[p]->data) & 3u) != 0)
+            return R4D_NO(RAD_E_STRIDE);
+        if (qr < L->rows || sr < L->rows) return R4D_NO(RAD_E_SHAPE);
+        L->A.q[p] = (uint8_t*)qp[p]->data;
+        L->A.qs[p] = (float*)qsp[p]->data;
+        L->A.qld[p] = (long)qld;
+        L->A.qsld[p] = (long)sld;
+    }
+    L->qsub = (int)(grp / 128);
     return RAD_OK;
 }
 

@@ -64,8 +64,51 @@ extern "C" int r4d_rad_ar_wres_write_read_rmsnorm(const RadArgs* a, RadStream s)
     const int e = r4d_ar_wres_write_read_rmsnorm(
         a, in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags, in->my_seq,
         in->slot16, in->max_numel, in->max_blocks, cfgv.nblocks, cfgv.drain, in->my_stage,
-        (long)(uintptr_t)s);
+        (long)(uintptr_t)s, 0);
     return e == 0 ? RAD_OK : e == -1 ? RAD_E_INVAL : e == -2 ? RAD_E_SHAPE : RAD_E_DEVICE;
+}
+
+extern "C" int r4d_rad_ar_wres_write_read_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 2) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+    if (r4d_geti_or(a, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    const int e = r4d_ar_wres_write_read_rmsnorm(
+        a, in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags, in->my_seq,
+        in->slot16, in->max_numel, in->max_blocks, cfgv.nblocks, cfgv.drain, in->my_stage,
+        (long)(uintptr_t)s, 1);
+    return e == 0 ? RAD_OK : e == -1 ? RAD_E_INVAL : e == -2 ? RAD_E_SHAPE : RAD_E_DEVICE;
+}
+
+static int r4d_ar_wres_4rank_entry(const RadArgs* a, RadStream s, int hq8) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+    if (r4d_geti_or(a, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const int e = r4d_ar_wres_write_read_rmsnorm_4rank(
+        a, in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+        in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+        in->my_scratch, in->my_flags, in->my_seq, in->slot16, in->max_numel, in->max_blocks,
+        (int)in->rank, cfgv.nblocks, cfgv.drain, cfgv.acq, cfgv.pub, early,
+        early ? in->gate_ctr : 0L, (long)(uintptr_t)s, hq8);
+    if (e != 0) return e == -1 ? RAD_E_INVAL : e == -2 ? RAD_E_SHAPE : RAD_E_DEVICE;
+    return early ? RAD_LINK_ENDED : RAD_OK;
+}
+
+extern "C" int r4d_rad_ar_wres_write_read_rmsnorm_4rank(const RadArgs* a, RadStream s) {
+    return r4d_ar_wres_4rank_entry(a, s, 0);
+}
+
+extern "C" int r4d_rad_ar_wres_write_read_rmsnorm_had_quant_i8g_4rank(const RadArgs* a,
+                                                                      RadStream s) {
+    return r4d_ar_wres_4rank_entry(a, s, 1);
 }
 
 /* ------------------------------------------------------------------ six ranks
